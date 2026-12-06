@@ -1,0 +1,154 @@
+import AppKit
+
+/// Copying a capture.
+@MainActor
+enum Clipboard {
+    /// The Mac's clipboard, or in a scratch home one of the run's own, so a check never replaces what the
+    /// user has copied.
+    static let board: NSPasteboard = App.scratchHome == nil ? .general : NSPasteboard(name: NSPasteboard.Name("com.ysr.dotsnap.scratch.\(getpid())"))
+
+    /// Puts a picture on the clipboard as PNG and TIFF, which between them every app takes.
+    @discardableResult
+    static func copy(_ image: CGImage, scale: Double) -> Bool {
+        guard let png = PictureFile.data(image, format: .png, scale: scale) else { return false }
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
+        if let tiff = rep.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        board.clearContents()
+        return board.writeObjects([item])
+    }
+
+    @discardableResult
+    static func copy(_ id: String) -> Bool {
+        guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return false }
+        return copy(image, scale: shot.scale)
+    }
+}
+
+/// Saving a capture as a file.
+@MainActor
+enum Exporter {
+    enum Failure: LocalizedError {
+        case nothing
+        case folder(String)
+        case write(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .nothing: return "There is no picture to save."
+            case .folder(let path): return "The folder \(path) cannot be written to."
+            case .write(let why): return "The file could not be written: \(why)"
+            }
+        }
+    }
+
+    /// A name in `folder` that is not taken: the plain one, or with 2, 3 and so on after it.
+    static func freeName(_ base: String, ext: String, in folder: URL) -> URL {
+        var candidate = folder.appendingPathComponent("\(base).\(ext)")
+        var number = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folder.appendingPathComponent("\(base) \(number).\(ext)")
+            number += 1
+        }
+        return candidate
+    }
+
+    /// Writes a capture into the chosen folder, in the chosen kind of file, and says where it went.
+    static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil) -> Result<URL, Failure> {
+        guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return .failure(.nothing) }
+        let format = format ?? Preferences.shared.format
+        let folder = folder ?? Preferences.shared.saveFolder
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            return .failure(.folder(folder.path))
+        }
+        guard let data = PictureFile.data(image, format: format, scale: shot.scale) else { return .failure(.nothing) }
+        let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
+        do {
+            try data.write(to: file, options: .atomic)
+            return .success(file)
+        } catch {
+            return .failure(.write(error.localizedDescription))
+        }
+    }
+
+    /// A file of the capture for dragging out, in a folder of the app's own that is emptied at launch.
+    static func dragFile(_ id: String) -> URL? {
+        guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return nil }
+        let format = Preferences.shared.format
+        guard let data = PictureFile.data(image, format: format, scale: shot.scale) else { return nil }
+        let folder = dragFolder.appendingPathComponent(String(shot.id.prefix(8)), isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("\(ShotWords.fileName(shot.date)).\(format.ext)")
+        guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
+        return file
+    }
+
+    static var dragFolder: URL { App.home.appendingPathComponent("Dragged", isDirectory: true) }
+
+    /// Files made for dragging belong to the last run: whoever took one has their own copy by now.
+    static func emptyDragFolder() {
+        try? FileManager.default.removeItem(at: dragFolder)
+    }
+
+    /// The folder's name as a button shows it.
+    static func folderWords(_ folder: URL) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let path = folder.path
+        if path == home { return "Home" }
+        return folder.lastPathComponent
+    }
+
+    /// Asks which folder captures are saved in. Never in a scratch home.
+    static func chooseFolder(then done: @escaping () -> Void) {
+        guard App.scratchHome == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = Preferences.shared.saveFolder
+        panel.prompt = "Choose"
+        panel.message = "Captures are saved in this folder."
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            Preferences.shared.saveFolder = url
+            done()
+        }
+    }
+
+    static func reveal(_ file: URL) {
+        guard App.scratchHome == nil else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+    }
+}
+
+/// A view a capture can be dragged out of, as a file.
+@MainActor
+final class DragSource: NSObject, NSDraggingSource {
+    static let shared = DragSource()
+    /// How many drags were started in this run. For checks.
+    private(set) var started = 0
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+
+    /// The item a drag of this capture carries: its file, shown as its small picture.
+    func item(for id: String, frame: CGRect) -> NSDraggingItem? {
+        guard let file = Exporter.dragFile(id) else { return nil }
+        let item = NSDraggingItem(pasteboardWriter: file as NSURL)
+        let picture = Library.shared.thumb(id).map { NSImage(cgImage: $0, size: frame.size) }
+        item.setDraggingFrame(frame, contents: picture)
+        return item
+    }
+
+    /// Starts dragging a capture out of a view. Not in a scratch home, where nothing must reach the real Mac.
+    func begin(_ id: String, from view: NSView, frame: CGRect, event: NSEvent) {
+        guard let item = item(for: id, frame: frame) else { return }
+        started += 1
+        guard App.scratchHome == nil else { return }
+        view.beginDraggingSession(with: [item], event: event, source: self)
+    }
+}

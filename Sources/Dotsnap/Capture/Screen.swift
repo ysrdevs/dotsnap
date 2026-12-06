@@ -1,0 +1,229 @@
+import AppKit
+import ScreenCaptureKit
+
+/// A screen as the app sees it. Places are in the system's own count: points from the top left of the main
+/// screen, downwards.
+struct ScreenInfo: Equatable {
+    var id: UInt32
+    var name: String
+    var frame: CGRect
+    var scale: CGFloat
+}
+
+/// A window on screen that can be captured.
+struct WindowInfo: Equatable {
+    var id: UInt32
+    var app: String
+    var title: String
+    var frame: CGRect
+}
+
+enum CaptureError: LocalizedError {
+    case notAllowed
+    case noScreen
+    case windowGone
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notAllowed: return "macOS has not allowed Dotsnap to capture the screen."
+        case .noScreen: return "That screen is no longer there."
+        case .windowGone: return "That window is no longer there."
+        case .failed(let why): return "The capture did not work: \(why)"
+        }
+    }
+}
+
+/// Where pictures of the screen come from: the Mac, or a made-up one for pictures and checks.
+@MainActor
+protocol ScreenSource {
+    func screens() -> [ScreenInfo]
+    /// The windows on screen, the front one first.
+    func windows() -> [WindowInfo]
+    /// Where the pointer is.
+    func pointer() -> CGPoint
+    /// The whole of one screen, in its own pixels.
+    func grab(_ screen: ScreenInfo) async throws -> CGImage
+    /// One window by itself, in pixels, clear outside its rounded corners.
+    func grab(_ window: WindowInfo) async throws -> CGImage
+}
+
+@MainActor
+enum Screens {
+    /// A scratch home looks at a made-up screen and never at the real one, unless the run is the screen check.
+    static var source: ScreenSource = (App.scratchHome != nil && !App.realScreen) ? MadeUpScreen() : LiveScreen()
+
+    /// The screen a point is on, or the first one.
+    static func screen(at point: CGPoint, among screens: [ScreenInfo]) -> ScreenInfo? {
+        screens.first { $0.frame.contains(point) } ?? screens.first
+    }
+}
+
+/// Whether macOS lets the app capture the screen. macOS keeps the answer; the app only reads it, and asks
+/// only when the user presses the button that says so.
+@MainActor
+enum Permission {
+    enum State: String {
+        case granted, denied
+    }
+
+    /// How many times macOS was asked in this run, so a check can tell that nothing asks by itself.
+    private(set) static var requests = 0
+
+    /// Debug: DOTSNAP_PERMISSION=denied stands in for macOS's answer in a scratch home.
+    private static let pretended: State? = {
+        guard App.scratchHome != nil, !App.realScreen else { return nil }
+        return State(rawValue: App.environment["DOTSNAP_PERMISSION"] ?? "") ?? .granted
+    }()
+    /// For checks: an answer that changes during a run.
+    static var override: State?
+
+    static var state: State {
+        if let override { return override }
+        if let pretended { return pretended }
+        return CGPreflightScreenCaptureAccess() ? .granted : .denied
+    }
+
+    /// Brings up macOS's own question, the first time. After a no it does nothing: the switch is in System
+    /// Settings from then on.
+    static func ask() {
+        requests += 1
+        guard App.scratchHome == nil || App.realScreen else { return }
+        CGRequestScreenCaptureAccess()
+    }
+
+    static func openSystemSettings() {
+        guard App.scratchHome == nil, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else { return }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+/// The Mac's real screen, through ScreenCaptureKit.
+@MainActor
+final class LiveScreen: ScreenSource {
+    func screens() -> [ScreenInfo] {
+        NSScreen.screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            let id = number.uint32Value
+            return ScreenInfo(id: id, name: screen.localizedName, frame: CGDisplayBounds(id), scale: screen.backingScaleFactor)
+        }
+    }
+
+    func windows() -> [WindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        let own = Int(getpid())
+        return list.compactMap { entry in
+            guard (entry[kCGWindowLayer as String] as? Int) == 0,
+                  (entry[kCGWindowOwnerPID as String] as? Int) != own,
+                  (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let id = entry[kCGWindowNumber as String] as? UInt32,
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.width >= 40, frame.height >= 40 else { return nil }
+            return WindowInfo(id: id, app: entry[kCGWindowOwnerName as String] as? String ?? "", title: entry[kCGWindowName as String] as? String ?? "", frame: frame)
+        }
+    }
+
+    func pointer() -> CGPoint {
+        let place = NSEvent.mouseLocation
+        let height = NSScreen.screens.first?.frame.height ?? 0
+        return CGPoint(x: place.x, y: height - place.y)
+    }
+
+    /// The app's own windows that must not be in a picture of the screen: everything but pinned pictures,
+    /// which are there to be seen.
+    static var hidden: () -> Set<UInt32> = { [] }
+
+    func grab(_ screen: ScreenInfo) async throws -> CGImage {
+        let content = try await content()
+        guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
+        let hidden = Self.hidden()
+        let own = content.windows.filter { hidden.contains($0.windowID) }
+        return try await take(SCContentFilter(display: display, excludingWindows: own), whole(screen))
+    }
+
+    /// One screen with a single window on it and nothing else, not even the desktop. Only the screen check
+    /// uses it, on a window it puts up itself, so nothing of the Mac's own is ever in its pictures.
+    func grab(_ screen: ScreenInfo, only window: UInt32) async throws -> CGImage {
+        let content = try await content()
+        guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
+        guard let found = content.windows.first(where: { $0.windowID == window }) else { throw CaptureError.windowGone }
+        return try await take(SCContentFilter(display: display, including: [found]), whole(screen))
+    }
+
+    private func whole(_ screen: ScreenInfo) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int((screen.frame.width * screen.scale).rounded())
+        configuration.height = Int((screen.frame.height * screen.scale).rounded())
+        configuration.showsCursor = false
+        configuration.captureResolution = .best
+        return configuration
+    }
+
+    func grab(_ window: WindowInfo) async throws -> CGImage {
+        let content = try await content()
+        guard let found = content.windows.first(where: { $0.windowID == window.id }) else { throw CaptureError.windowGone }
+        let filter = SCContentFilter(desktopIndependentWindow: found)
+        let configuration = SCStreamConfiguration()
+        let scale = CGFloat(filter.pointPixelScale)
+        configuration.width = Int((filter.contentRect.width * scale).rounded())
+        configuration.height = Int((filter.contentRect.height * scale).rounded())
+        configuration.showsCursor = false
+        configuration.captureResolution = .best
+        // The window alone, clear outside its corners. Its shadow is drawn by the app when one is wanted.
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.shouldBeOpaque = false
+        return try await take(filter, configuration)
+    }
+
+    private func content() async throws -> SCShareableContent {
+        do {
+            return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            throw Permission.state == .granted ? CaptureError.failed(error.localizedDescription) : CaptureError.notAllowed
+        }
+    }
+
+    private func take(_ filter: SCContentFilter, _ configuration: SCStreamConfiguration) async throws -> CGImage {
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        } catch {
+            throw CaptureError.failed(error.localizedDescription)
+        }
+    }
+}
+
+/// What is done to a picture between the screen and the history.
+enum Trim {
+    /// The part of a screen's picture under a rectangle given in points from the screen's top left. Whole
+    /// pixels: the rectangle grows to the pixels it touches.
+    static func crop(_ picture: CGImage, to rect: CGRect, scale: CGFloat) -> CGImage? {
+        let pixels = pixelRect(rect, scale: scale).intersection(CGRect(x: 0, y: 0, width: picture.width, height: picture.height))
+        guard pixels.width >= 1, pixels.height >= 1 else { return nil }
+        return picture.cropping(to: pixels)
+    }
+
+    static func pixelRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let left = (rect.minX * scale).rounded(.down), top = (rect.minY * scale).rounded(.down)
+        let right = (rect.maxX * scale).rounded(.up), bottom = (rect.maxY * scale).rounded(.up)
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    /// How far a window's drawn shadow reaches, in points: to the sides, above and below.
+    static let shadowSide: CGFloat = 44
+    static let shadowTop: CGFloat = 30
+    static let shadowBottom: CGFloat = 58
+
+    /// A window's picture with a soft shadow under it, the way macOS shows a window.
+    static func shadowed(_ window: CGImage, scale: CGFloat) -> CGImage? {
+        let width = CGFloat(window.width) / scale, height = CGFloat(window.height) / scale
+        let size = CGSize(width: width + shadowSide * 2, height: height + shadowTop + shadowBottom)
+        return Dots.bitmap(size: size, scale: scale) { context in
+            let rect = CGRect(x: shadowSide, y: shadowTop, width: width, height: height)
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 0, height: -14 * scale), blur: 24 * scale, color: RGB.black.cg(0.42))
+            Render.put(window, in: rect, context)
+            context.restoreGState()
+        }
+    }
+}

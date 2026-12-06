@@ -1,0 +1,197 @@
+# How Dotsnap works
+
+An app that takes pictures of the screen, lets them be drawn on, and pins them above other windows. One Swift
+package, no dependencies, AppKit drawn with layers. macOS 14 or later.
+
+## Layout
+
+```
+Sources/Dotsnap/
+  App/      start-up, the made-up screen for pictures and checks, the checks themselves
+  Capture/  everything that talks to the screen: ScreenCaptureKit, the permission, the shortcuts, the
+            overlay an area or a window is chosen on, and the capture from start to finish
+  Editor/   the one renderer, the editor's model, and the canvas marks are drawn on
+  Kit/      the dot look: colours, dot text, small controls
+  Menu/     the menu bar item, its menu, open at login
+  Model/    captures and marks, the history, settings, shortcuts, the clipboard and files
+  Pin/      pinned pictures, and the small picture in the corner after a capture
+  Window/   the window: the list of captures, the open capture with its tools, settings
+  Update/   the daily look for a new version, the window that offers it, installing it
+Resources/  Info.plist and the icon
+Scripts/    build.sh, package.sh, identity.sh, the icon and the disk image's window
+```
+
+## Taking a picture
+
+Everything the app knows about the screen comes through one protocol, `ScreenSource`: the screens, the windows
+on them, where the pointer is, and a picture of a screen or of one window. `LiveScreen` is the real one, on
+ScreenCaptureKit. `MadeUpScreen` draws a screen with three windows in code, for pictures and checks.
+
+`LiveScreen` takes single pictures with `SCScreenshotManager`. A screen is a filter of that display with the
+app's own windows left out (`LiveScreen.hidden`: every visible window of the app but the pinned pictures,
+which are there to be seen). A window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
+whole even where something covers it, with see-through corners. The pointer is never in a picture.
+
+`Capturer.capture` is one capture from start to finish:
+
+- **Whole screen**: the screen the pointer is on, at once.
+- **Area and window**: every screen is taken first and shown still on an overlay (`OverlayController`), so
+  what is chosen is what was there when the shortcut was pressed. An area is cut from that still picture
+  (`Trim.crop`), in whole pixels. A window is asked for again by itself once it is clicked.
+
+A picture's scale is what macOS hands over: a window 640 points wide that comes back 1280 pixels wide is at 2.
+The scale is kept with the capture and written into saved files as dots per inch (72 times the scale), so a
+Retina capture opens at the size it had on screen.
+
+macOS is asked for a window without its shadow (`ignoreShadowsSingleWindow`). When Shadow Around a Window is on
+the app draws its own (`Trim.shadowed`), the same on every Mac, on a see-through margin.
+
+## Choosing
+
+The overlay is one borderless window per screen, above everything, showing that screen's still picture. In
+area mode the pointer has hairlines and a magnifier with the pixel under it; a drag lights the area, dims the
+rest and shows the size in pixels. In window mode the window under the pointer is lit, found from the list
+of windows taken with the pictures, front to back. Space changes mode and Esc gives up. An area belongs to the
+screen the drag started on.
+
+## Shortcuts
+
+The three shortcuts are Carbon hot keys (`RegisterEventHotKey`), which need no permission and reach the app
+whatever is in front. `Hotkeys.apply` registers what Settings holds: a shortcut needs Command, Control or
+Option; the same keys twice go to the first way of capturing; keys another app holds are shown as taken.
+While a shortcut is being set in Settings the others are paused, so pressing one sets it and does not fire it.
+
+## Captures and marks
+
+A `Shot` is one capture: when, how, from which app or screen, its size in pixels, its scale, its `Mark`s and
+its crop. A `Mark` is one thing drawn on it (`arrow`, `line`, `box`, `text`, `highlight`, `hide`, `step`) with
+two points in the picture's own pixels, a colour and a weight.
+
+`Library` is the history. Each capture is a PNG of the untouched picture and a small copy for the list, in
+`~/Library/Application Support/Dotsnap/Captures`, and `captures.json` holds the shots with their marks. So a
+capture can be opened later and its marks moved or taken off: nothing is ever drawn into the kept picture.
+The crop is kept the same way, as a rectangle. The history holds the last 20, 50 or 100; older ones are
+deleted with their files. Files the user saved elsewhere are theirs and are never touched.
+
+## Drawing
+
+`Render` is the one place marks are drawn. The canvas, the clipboard, a saved file, a pinned picture and the
+small pictures in the list all come from it, so they cannot differ. Hidden parts are drawn first, highlights
+next, and everything else on top, each kind in the order it was made.
+
+A hidden part is cut from another version of the whole picture: one made of blocks, each the average of what
+it covers, or one blurred (`Hidden`). What is copied or saved holds only that; the pixels that were there are
+not in it. A highlight multiplies its colour into the picture, as a marker pen does, with a thin wash so it
+shows on dark pictures too.
+
+`Editor` is the model of the open capture: the tool, the colour, the weight, the chosen mark, a crop being
+dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the picture fitted into the pane,
+marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.
+
+## Pins and the corner
+
+A pinned picture is a borderless, non-activating panel at the floating level that joins every desktop
+(`PinController`). It keeps the picture's proportions: scrolling or pinching zooms it between a fifth and four
+times its size. A capture with see-through parts, such as a window with its shadow, is pinned with no frame
+of its own.
+
+After a capture taken while the window is closed, `CardController` shows it small in the corner of the screen
+it came from for six seconds, longer while the pointer is on it. The card can be dragged out as a file, and
+has buttons to copy, save and pin.
+
+## Files and the clipboard
+
+`Clipboard.copy` puts PNG and TIFF data on the pasteboard. `Exporter.save` writes `Dotsnap <date> at <time>`
+as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has no see-through parts, so what
+was clear becomes white. A drag out of the app is a PNG written into a `Dragged` folder of the app's own,
+which is emptied when the app opens.
+
+## Permission
+
+macOS lets an app take pictures of the screen only after the user has switched it on in System Settings.
+`Permission.state` reads that (`CGPreflightScreenCaptureAccess`) and asks nothing. The question itself
+(`CGRequestScreenCaptureAccess`) is put only when the user presses Ask macOS on the pane that explains it,
+which is shown when a capture is tried without permission.
+
+## Room for recording
+
+1.0 takes pictures only. Recording the screen is planned, and the parts are split with that in mind:
+`ScreenSource` is the only thing that knows ScreenCaptureKit, and a stream would be one more thing it hands
+out; choosing an area or a window on the overlay is separate from what is then done with the choice; and a
+`Shot` already says what kind of capture it is and where its file is.
+
+## Updates
+
+Once a day, unless that is switched off in Settings, the app asks GitHub for the newest release of
+`ysrdevs/dotsnap`: one request, with nothing about the Mac in it. Nothing is downloaded until Install and
+Relaunch is pressed. Then the release's disk image is downloaded and has to be the size GitHub gave. It is
+opened read-only and out of sight, and the app inside is checked by macOS against one rule: it is Dotsnap,
+signed with the developer's Developer ID, and notarized by Apple. Its version has to be newer than the one
+running. It is copied beside the installed app and checked again, the two change places in one step, and the
+new one is opened.
+
+The notes shown are the release's text up to its `## Install` or `## Checksum` heading. A release needs a tag
+that is a version (`v1.1`) and a `.dmg` with `Dotsnap.app` at its top.
+
+## Checks and pictures
+
+The checks run inside the app:
+
+```bash
+DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS/Dotsnap --self-test core
+```
+
+`core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
+made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
+back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
+made-up pointer, pins, the corner card, the window and settings, what happens without permission, how long
+drawing takes, and at the end that nothing was asked of macOS.
+
+`update` covers versions, GitHub's answer, the notes, the update window's states, and an install on a copy in a
+scratch folder; with `DOTSNAP_UPDATE_TEST_IMAGE=<a released .dmg>` it also installs that image under the real
+rule.
+
+`screen` is the real thing and is run by hand, as an app, so that macOS knows who is asking:
+
+```bash
+open -n -W --env DOTSNAP_HOME=/tmp/dotsnap-screen --stdout /tmp/dotsnap-screen.log --stderr /tmp/dotsnap-screen.log build/Dotsnap.app --args --self-test screen --real-screen
+```
+
+It asks macOS for permission if there is none, which only the person at the Mac can answer. Then it puts up a
+small window of its own with four coloured squares and takes pictures of that window and nothing else: by
+itself, and as the only thing on its screen. It checks their size, scale and colours, the see-through corner,
+and an area cut from them. The pictures stay in the scratch folder.
+
+With `DOTSNAP_HOME` set the app shows a made-up screen, keeps its settings and captures in that folder, keeps
+its windows far off screen, uses a clipboard of its own, puts nothing in the menu bar, holds no shortcuts and
+never asks macOS anything. Checks and pictures refuse to run without it.
+
+| Switch | What it does |
+| --- | --- |
+| `DOTSNAP_HOME=<folder>` | A made-up screen, settings and captures in that folder, windows off screen, nothing asked of macOS |
+| `--real-screen` | With `DOTSNAP_HOME`: the real screen all the same, for the `screen` check |
+| `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `area`, `window`, `desk` |
+| `DOTSNAP_STEP=<number>` | How far along the scene is: how many marks are drawn, or how far an area's drag has got from 0 to 1 |
+| `DOTSNAP_SIZE=1180x760` | The window's size in such a picture |
+| `DOTSNAP_CAPTURE_ICON=<png>` | A picture of the menu bar icon |
+| `DOTSNAP_BACKDROP=none` | The picture with nothing behind the window |
+| `DOTSNAP_UPDATE_DEMO=<state>` with `DOTSNAP_CAPTURE_UPDATE=<png>` | A picture of the update window with a made-up release |
+| `DOTSNAP_UPDATE_FEED=<json or address>` | A made-up answer in place of GitHub's |
+| `DOTSNAP_PERMISSION=granted`, `denied` | Stands in for macOS's answer in a scratch home |
+| `DOTSNAP_SET="key=value,…"` | Settings for one run, not saved |
+| `DOTSNAP_SCALE=2` | Pictures at that scale whatever the screen |
+| `DOTSNAP_STILL=1` | No motion, so a picture shows the settled state |
+| `DOTSNAP_MENU=on` | The menu bar item even in a scratch home |
+| `--self-test <name>` | Runs a check and exits |
+
+## Icon and packaging
+
+`swift Scripts/make-icon.swift Resources` draws the icon in code and writes `Resources/AppIcon.icns` and
+`docs/icon.png`. Every size is drawn at that size.
+
+`Scripts/package.sh` builds `dist/Dotsnap-<version>.dmg`: an Apple silicon build, signed with Developer ID and
+the hardened runtime, notarized and stapled, in a laid-out image that is itself signed, notarized and stapled.
+The app has no entitlements: taking pictures of the screen is guarded by the user's own yes, not by a
+signature. The notary profile's name comes from `NOTARY_PROFILE` in the environment, then the untracked
+`Scripts/local.env`. The image's window is drawn by `Scripts/make-dmg-background.swift` and laid out by
+`Scripts/make-dmg-layout.swift`.

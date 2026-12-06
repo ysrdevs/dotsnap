@@ -1,0 +1,1048 @@
+import AppKit
+import Carbon.HIToolbox
+
+/// The checks of everything but updates, on a made-up Mac: `Dotsnap --self-test core`, with DOTSNAP_HOME set.
+///
+/// Nothing here looks at the real screen, takes a key from the Mac, touches the clipboard or asks macOS
+/// anything. The last checks say so by counting.
+@MainActor
+enum CoreSelfTest {
+    private static func check(_ ok: Bool, _ what: String) { SelfTest.check(ok, what) }
+
+    // MARK: Helpers
+
+    /// A picture's pixels, read once.
+    private struct Pixels {
+        let width: Int, height: Int
+        let bytes: [UInt8]
+
+        init?(_ image: CGImage?) {
+            guard let image, let bytes = image.bytes() else { return nil }
+            width = image.width
+            height = image.height
+            self.bytes = bytes
+        }
+
+        subscript(x: Int, y: Int) -> Pixel {
+            guard x >= 0, y >= 0, x < width, y < height else { return Pixel(r: -1, g: -1, b: -1, a: -1) }
+            let at = (y * width + x) * 4
+            return Pixel(r: Int(bytes[at]), g: Int(bytes[at + 1]), b: Int(bytes[at + 2]), a: Int(bytes[at + 3]))
+        }
+    }
+
+    /// A plain picture, or one of upright black and white stripes two pixels wide.
+    private static func plain(_ width: Int, _ height: Int, _ colour: RGB = .white, stripes: Bool = false) -> CGImage {
+        Dots.bitmap(size: CGSize(width: width, height: height), scale: 1) { context in
+            context.setFillColor(colour.cg())
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            guard stripes else { return }
+            context.setFillColor(RGB.black.cg())
+            for x in stride(from: 0, to: width, by: 4) { context.fill(CGRect(x: x, y: 0, width: 2, height: height)) }
+        }!
+    }
+
+    private static func wait(_ seconds: Double) async {
+        try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+    }
+
+    /// Waits for something to become true, for two seconds at most.
+    @discardableResult
+    private static func until(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<400 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
+
+    /// Starts a capture that has to be chosen, does `act` on the screen's overlay, and waits for the result.
+    private static func choose(_ mode: CaptureMode, _ act: (OverlayView) -> Void) async -> Shot? {
+        let task = Task { @MainActor in await Capturer.run(mode) }
+        await until { OverlayController.shared.isOpen }
+        if let view = OverlayController.shared.views.first { act(view) }
+        return await task.value
+    }
+
+    private static func near(_ a: CGPoint, _ b: CGPoint, _ slack: CGFloat = 1.5) -> Bool {
+        abs(a.x - b.x) <= slack && abs(a.y - b.y) <= slack
+    }
+
+    private static func clipboardSize() -> CGSize? {
+        guard let data = Clipboard.board.data(forType: .png), let rep = NSBitmapImageRep(data: data) else { return nil }
+        return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+    }
+
+    private static var source: MadeUpScreen? { Screens.source as? MadeUpScreen }
+
+    // MARK: The run
+
+    static func run() async -> Int {
+        guard App.scratchHome != nil, source != nil else {
+            print("The core checks need DOTSNAP_HOME and the made-up screen.")
+            return 1
+        }
+        kit()
+        shortcuts()
+        geometry()
+        madeUpScreen()
+        await captures()
+        history()
+        marks()
+        files()
+        editorModel()
+        canvas()
+        pins()
+        await card()
+        windowAndSettings()
+        await permission()
+        timing()
+        nothingAsked()
+        return SelfTest.finish()
+    }
+
+    // MARK: Kit and settings
+
+    private static func kit() {
+        check(Preferences.shared.accent == .violet, "the dots are violet until another colour is chosen")
+        check(Look.accent == RGB(0xA98BFF), "violet is A98BFF")
+        check(Accent.allCases.count == 6 && Accent.allCases.first == .violet, "six colours, violet first")
+        check(DotFont.columns("1416 × 1016") <= 78, "the largest size a capture has fits the display over the picture")
+        let words = Dots.text("COPIED", columns: 41, pitch: 2, scale: 2, lit: RGB.white.cg(), unlit: nil)
+        check(words?.width == 164 && words?.height == 28, "a dot display is as many pixels as its dots need")
+        let preferences = Preferences.shared
+        check(preferences.copiesAfterCapture && !preferences.savesAfterCapture && preferences.showsCard && preferences.windowShadow, "a new capture is copied and shown in the corner, not saved, and a window keeps its shadow")
+        check(preferences.format == .png && preferences.historyLimit == 50, "PNG, and the last 50 captures, to begin with")
+        check(preferences.saveFolder.path.hasPrefix(App.home.path), "a scratch home saves into itself, never onto the Desktop")
+        check(Clipboard.board.name != NSPasteboard.general.name, "a scratch home copies to a clipboard of its own")
+        preferences.format = .jpeg
+        check(Preferences.shared.format == .jpeg, "a choice is kept at once")
+        preferences.format = .png
+        let kept = (try? Data(contentsOf: App.home.appendingPathComponent("settings.plist"))).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+        check(kept?["format"] as? String == "png", "settings of a scratch home are a file in it")
+    }
+
+    private static func shortcuts() {
+        check(CaptureMode.area.defaultShortcut.words == "⇧⌘2", "an area is Shift Command 2")
+        check(CaptureMode.window.defaultShortcut.words == "⌥⇧⌘2", "a window is Option Shift Command 2")
+        check(CaptureMode.screen.defaultShortcut.words == "⇧⌘1", "the whole screen is Shift Command 1")
+        let made = Shortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: [.control, .command, .capsLock])
+        check(Shortcut(saved: made.saved) == made && made.words == "⌃⌘K", "a shortcut reads back as it was kept, without the keys that do not count")
+        check(Shortcut(saved: "") == nil && Shortcut(saved: "x:y") == nil, "an empty or broken entry is no shortcut")
+        check(!Shortcut(keyCode: 0, modifiers: [.shift]).isUsable && !Shortcut(keyCode: 0, modifiers: []).isUsable, "a bare key, or one with Shift alone, is not a shortcut")
+        check(made.menuKey == "k" && Shortcut(keyCode: UInt32(kVK_F5), modifiers: [.command]).menuKey == nil, "a menu shows the key when it is one letter")
+        check(made.carbonModifiers == UInt32(cmdKey | controlKey), "the modifier keys as the system's table counts them")
+        check(EmptyPane.dotWords(CaptureMode.area.defaultShortcut) == "SHIFT CMD 2" && EmptyPane.dotWords(nil) == "NO KEYS", "a shortcut in dots is written in words")
+
+        Hotkeys.apply()
+        check(CaptureMode.allCases.allSatisfy { Hotkeys.standing[$0] == .on }, "all three shortcuts are taken up")
+        check(Hotkeys.pretended.count == 3 && Hotkeys.held == 0, "in a scratch home they are only written down: macOS holds none")
+        check(Hotkeys.shortcut(for: .area) == CaptureMode.area.defaultShortcut, "a working shortcut is the one the menus show")
+
+        var fired: [CaptureMode] = []
+        let wired = Hotkeys.fire
+        Hotkeys.fire = { fired.append($0) }
+        Hotkeys.pressed(0); Hotkeys.pressed(1); Hotkeys.pressed(2); Hotkeys.pressed(9)
+        check(fired == [.area, .window, .screen], "each shortcut starts its own way to capture, and an unknown one nothing")
+        Hotkeys.paused = true
+        Hotkeys.pressed(0)
+        check(fired.count == 3, "shortcuts are quiet while one is being typed into a field")
+        Hotkeys.paused = false
+        Hotkeys.fire = wired
+
+        Hotkeys.set(CaptureMode.area.defaultShortcut, for: .window)
+        check(Hotkeys.standing[.area] == .on && Hotkeys.standing[.window] == .taken, "the same keys twice: the first way keeps them")
+        Hotkeys.set(CaptureMode.window.defaultShortcut, for: .window)
+        Hotkeys.pretendTaken = [CaptureMode.screen.defaultShortcut]
+        Hotkeys.apply()
+        check(Hotkeys.standing[.screen] == .taken && Hotkeys.shortcut(for: .screen) == nil, "keys another app has are said to be taken, and no menu shows them")
+        Hotkeys.pretendTaken = []
+        Hotkeys.set(nil, for: .screen)
+        check(Hotkeys.standing[.screen] == Hotkeys.Standing.none && (Preferences.shared.shortcuts[.screen] ?? nil) == nil, "a shortcut can be taken away, and stays away")
+        Hotkeys.set(CaptureMode.screen.defaultShortcut, for: .screen)
+        check(Hotkeys.standing[.screen] == .on, "and given back")
+
+        // The field in the settings, typed into.
+        let field = ShortcutField(.area)
+        check(field.words == "⇧⌘2", "a shortcut's field shows its keys")
+        check(!field.press(keyCode: 40, modifiers: [.command]), "a field that is not waiting takes no keys")
+        field.begin()
+        check(field.recording && Hotkeys.paused && field.words == "Press the keys", "a clicked field waits for keys")
+        check(field.press(keyCode: UInt16(kVK_ANSI_K), modifiers: [.shift]) && field.recording, "a key with Shift alone is not taken")
+        check(field.press(keyCode: UInt16(kVK_ANSI_K), modifiers: [.control, .option]) && !field.recording, "a key with Control and Option is")
+        check(Hotkeys.shortcut(for: .area)?.words == "⌃⌥K" && !Hotkeys.paused, "the new shortcut works at once")
+        field.begin()
+        _ = field.press(keyCode: 53, modifiers: [])
+        check(!field.recording && Hotkeys.shortcut(for: .area)?.words == "⌃⌥K", "Escape leaves the shortcut as it was")
+        field.begin()
+        _ = field.press(keyCode: 51, modifiers: [])
+        check(Hotkeys.standing[.area] == Hotkeys.Standing.none && field.words == "None", "Delete takes the shortcut away")
+        field.take(CaptureMode.area.defaultShortcut)
+        check(Hotkeys.shortcut(for: .area) == CaptureMode.area.defaultShortcut, "the defaults are back for the rest of the checks")
+        let items = Sidebar.newItems()
+        check(items.map(\.title) == ["Capture Area", "Capture Window", "Capture Whole Screen"], "the three ways to capture, by name")
+        check(items.map(\.keyEquivalent) == ["2", "2", "1"] && items[1].keyEquivalentModifierMask == [.option, .shift, .command], "each with its shortcut beside it")
+    }
+
+    private static func geometry() {
+        check(Trim.pixelRect(CGRect(x: 10.2, y: 5.6, width: 20.3, height: 10.1), scale: 2) == CGRect(x: 20, y: 11, width: 41, height: 21), "an area grows to the whole pixels it touches")
+        let picture = plain(200, 100)
+        check(Trim.crop(picture, to: CGRect(x: 10, y: 10, width: 30, height: 20), scale: 2).map { $0.width == 60 && $0.height == 40 } == true, "a crop is as many pixels as its points times the scale")
+        check(Trim.crop(picture, to: CGRect(x: 90, y: 40, width: 50, height: 50), scale: 2).map { $0.width == 20 && $0.height == 20 } == true, "a crop stops at the picture's edge")
+        check(Trim.crop(picture, to: CGRect(x: 500, y: 500, width: 10, height: 10), scale: 2) == nil, "a crop outside the picture is nothing")
+        let two = [ScreenInfo(id: 1, name: "A", frame: CGRect(x: 0, y: 0, width: 100, height: 100), scale: 2), ScreenInfo(id: 2, name: "B", frame: CGRect(x: 100, y: 0, width: 100, height: 100), scale: 1)]
+        check(Screens.screen(at: CGPoint(x: 150, y: 50), among: two)?.id == 2 && Screens.screen(at: CGPoint(x: 900, y: 50), among: two)?.id == 1, "the pointer's screen is found, or the first one")
+        check(OverlayView.sizeWords(CGRect(x: 0, y: 0, width: 320, height: 200), scale: 2) == "640 × 400", "the size beside a choice is in the capture's pixels")
+        let shadowed = Trim.shadowed(plain(200, 100), scale: 2)
+        check(shadowed.map { $0.width == 200 + Int(Trim.shadowSide * 4) && $0.height == 100 + Int((Trim.shadowTop + Trim.shadowBottom) * 2) } == true, "a window's shadow adds a margin around it")
+        if let pixels = Pixels(shadowed) {
+            check(pixels[0, 0].a == 0 && pixels[Int(Trim.shadowSide * 2) + 5, Int(Trim.shadowTop * 2) + 5].near(.white), "the margin is clear at its corner and the window is whole inside it")
+            check(pixels[pixels.width / 2, pixels.height - Int(Trim.shadowBottom * 2) + 12].a > 20, "the shadow is darkest under the window")
+        } else {
+            check(false, "a shadowed window can be read")
+        }
+    }
+
+    private static func madeUpScreen() {
+        let screen = MadeUpScreen()
+        let whole = screen.whole()
+        check(whole.width == 2880 && whole.height == 1800, "the made-up screen is 1440 by 900 points at two pixels a point")
+        let patch = MadeUpScreen.patch
+        check(whole.pixel(Int(patch.midX * 2), Int(patch.midY * 2))?.near(MadeUpScreen.patchColour) == true, "its chart has the plain patch the checks measure")
+        let charts = screen.picture(of: MadeUpScreen.charts)
+        check(charts.width == 1280 && charts.height == 860, "a made-up window is its own size in pixels")
+        check(charts.pixel(0, 0)?.a == 0 && charts.pixel(86, 172)?.near(MadeUpScreen.patchColour) == true, "it is clear outside its round corners")
+        check(screen.windows().first == MadeUpScreen.browser, "the front window comes first")
+        check(screen.grabs == 0, "drawing a picture is not taking one")
+    }
+
+    // MARK: Capturing
+
+    private static func captures() async {
+        guard let source else { return }
+        let library = Library.shared
+        check(library.shots.isEmpty, "a new home has no captures")
+        check(Permission.state == .granted, "the made-up Mac allows captures")
+        MainWindow.shared.close()
+
+        // The whole screen.
+        var announced: [Shot] = []
+        let wired = Capturer.taken
+        Capturer.taken = { shot, screen in announced.append(shot); wired(shot, screen) }
+        let whole = await Capturer.run(.screen)
+        check(whole?.mode == .screen && whole?.width == 2880 && whole?.height == 1800 && whole?.scale == 2, "the whole screen is captured at its own pixels")
+        check(whole?.source == "Studio Display" && whole?.title == "Whole screen", "and named for what it is")
+        check(library.shots.count == 1 && library.selected == whole?.id, "it is first in the history and chosen")
+        check(announced.count == 1 && source.grabs == 1, "one picture was taken for it")
+        check(clipboardSize() == CGSize(width: 2880, height: 1800), "it is on the clipboard as it was taken")
+        check(Clipboard.board.data(forType: .tiff) != nil, "as TIFF too, for the apps that want that")
+        check(CardController.shared.isShowing, "and shown in the corner")
+        CardController.shared.dismiss()
+        library.flush()
+        check(whole.map { FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\($0.id).png").path) } == true, "its picture is a file in the home's own folder")
+
+        // An area: exactly the patch, so every pixel of the result is known.
+        let patch = MadeUpScreen.patch
+        let area = await choose(.area) { view in
+            check(view.mode == .area && view.hintWords.hasPrefix("Drag over an area"), "choosing an area says what to do")
+            view.pointerMoved(to: CGPoint(x: 300, y: 300))
+            check(view.selection == nil, "moving the pointer chooses nothing")
+            view.begin(at: patch.origin)
+            view.drag(to: CGPoint(x: patch.maxX, y: patch.maxY))
+            check(view.selection == patch, "a drag chooses the rectangle between its ends")
+            view.release()
+        }
+        check(area?.mode == .area && area?.width == 28 && area?.height == 28, "an area is captured at the pixels it covers")
+        if let area, let pixels = Pixels(library.picture(area.id)) {
+            let all = [(0, 0), (27, 0), (0, 27), (27, 27), (14, 14)].allSatisfy { pixels[$0.0, $0.1].near(MadeUpScreen.patchColour) }
+            check(all, "and holds exactly what was under the drag, corner to corner")
+        } else {
+            check(false, "the area's picture can be read")
+        }
+        check(!OverlayController.shared.isOpen && !Capturer.busy, "the choosing is gone afterwards")
+        check(source.grabs == 2, "an area takes one picture of the screen, before the choosing")
+
+        // A drag dragged backwards, and one that runs off the screen.
+        let backwards = await choose(.area) { view in
+            view.begin(at: CGPoint(x: 400, y: 300))
+            view.drag(to: CGPoint(x: 200, y: 200))
+            view.release()
+        }
+        check(backwards?.width == 400 && backwards?.height == 200, "a drag up and to the left chooses the same")
+        let edge = await choose(.area) { view in
+            view.begin(at: CGPoint(x: 1400, y: 880))
+            view.drag(to: CGPoint(x: 2000, y: 1200))
+            view.release()
+        }
+        check(edge?.width == 80 && edge?.height == 40, "a drag past the edge stops at the edge")
+
+        // A slip of the hand, then giving up.
+        let before = library.shots.count
+        let nothing = await choose(.area) { view in
+            view.begin(at: CGPoint(x: 100, y: 100))
+            view.drag(to: CGPoint(x: 102, y: 101))
+            view.release()
+            check(OverlayController.shared.isOpen && view.selection == nil, "a drag of two points is a slip, and the choosing stays")
+            if let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) {
+                view.keyDown(with: escape)
+            } else {
+                OverlayController.shared.cancel()
+            }
+        }
+        check(nothing == nil && library.shots.count == before, "Escape gives the capture up and keeps nothing")
+
+        // Space turns an area into a window and back.
+        let window = await choose(.area) { view in
+            if let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49) {
+                view.keyDown(with: space)
+            }
+            check(view.mode == .window && OverlayController.shared.mode == .window && view.hintWords.hasPrefix("Click a window"), "Space turns to choosing a window")
+            view.pointerMoved(to: CGPoint(x: 20, y: 880))
+            check(view.hovered == nil, "the desktop is no window")
+            view.release()
+            check(OverlayController.shared.isOpen, "a click on the desktop chooses nothing")
+            view.pointerMoved(to: CGPoint(x: 1200, y: 300))
+            check(view.hovered == MadeUpScreen.notes, "the window under the pointer is the one offered")
+            view.pointerMoved(to: CGPoint(x: 400, y: 450))
+            check(view.hovered == MadeUpScreen.browser, "where two overlap, the front one")
+            view.pointerMoved(to: CGPoint(x: 1200, y: 300))
+            view.release()
+        }
+        let shadow = (Int(Trim.shadowSide * 4), Int((Trim.shadowTop + Trim.shadowBottom) * 2))
+        check(window?.mode == .window && window?.source == "Notes" && window?.title == "Notes", "a window is captured by itself and named for its app")
+        check(window?.width == 1000 + shadow.0 && window?.height == 1160 + shadow.1, "with a soft shadow around it")
+        check(source.grabs == 6 + 1, "a window is asked for by itself, not cut out of the screen")
+        if let window, let pixels = Pixels(library.picture(window.id)) {
+            check(pixels[2, 2].a == 0 && pixels[Int(Trim.shadowSide * 2) + 80, Int(Trim.shadowTop * 2) + 200].near(RGB(0xFFFDF4)), "clear at the corner, the window inside")
+        }
+
+        // The window shortcut, with the shadow switched off.
+        Preferences.shared.windowShadow = false
+        let bare = await choose(.window) { view in
+            check(view.mode == .window, "the window shortcut starts with windows")
+            view.pointerMoved(to: CGPoint(x: 200, y: 200))
+            view.release()
+        }
+        check(bare?.source == "Charts" && bare?.width == 1280 && bare?.height == 860, "without its shadow a window is exactly its own size")
+        Preferences.shared.windowShadow = true
+
+        // Pressing the shortcut again while choosing gives up.
+        let first = Task { @MainActor in await Capturer.run(.area) }
+        await until { OverlayController.shared.isOpen }
+        let second = await Capturer.run(.area)
+        let firstResult = await first.value
+        check(second == nil && firstResult == nil && !OverlayController.shared.isOpen, "the shortcut again while choosing gives the capture up")
+
+        // After a capture: save it too, and neither.
+        Preferences.shared.savesAfterCapture = true
+        let saved = await Capturer.run(.screen)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
+        check(saved != nil && files.count == 1 && files[0].hasPrefix("Dotsnap ") && files[0].hasSuffix(".png"), "with saving on, a capture is written into the folder under a dated name")
+        Preferences.shared.savesAfterCapture = false
+        Preferences.shared.copiesAfterCapture = false
+        Clipboard.board.clearContents()
+        _ = await Capturer.run(.screen)
+        check(Clipboard.board.data(forType: .png) == nil, "with copying off, the clipboard is left alone")
+        Preferences.shared.copiesAfterCapture = true
+        Preferences.shared.showsCard = false
+        CardController.shared.dismiss()
+        _ = await Capturer.run(.screen)
+        check(!CardController.shared.isShowing, "with the corner off, nothing shows up there")
+        Preferences.shared.showsCard = true
+        Capturer.taken = wired
+        check(Capturer.lastError == nil, "none of this went wrong")
+
+        // What is no longer there.
+        var gone = false
+        do { _ = try await source.grab(WindowInfo(id: 99, app: "Gone", title: "", frame: .zero)) } catch { if case CaptureError.windowGone = error { gone = true } }
+        check(gone, "a window that has closed is said to be gone")
+        var none = false
+        do { _ = try await source.grab(ScreenInfo(id: 7, name: "Gone", frame: .zero, scale: 1)) } catch { if case CaptureError.noScreen = error { none = true } }
+        check(none, "and a screen that was unplugged")
+        CardController.shared.dismiss()
+    }
+
+    private static func history() {
+        let library = Library.shared
+        let before = library.shots
+        check(before.count >= 8 && before.first?.mode == .screen, "the history has every capture, the newest first")
+        // Marks are kept with a capture and read back.
+        if var shot = before.last {
+            shot.marks = [Mark(kind: .box, a: CGPoint(x: 10, y: 10), b: CGPoint(x: 90, y: 60), ink: .blue, weight: 3)]
+            shot.crop = CGRect(x: 0, y: 0, width: 100, height: 100)
+            library.update(shot)
+        }
+        library.flush()
+        let wanted = library.shots
+        library.load()
+        check(library.shots == wanted && library.shots.last?.marks.first?.ink == .blue && library.shots.last?.crop != nil, "captures, their marks and their cropping are read back as they were kept")
+        check(library.thumb(wanted[0].id).map { max($0.width, $0.height) == 320 } == true, "a small copy for the list is 320 pixels at most")
+        check(Sidebar.facts(for: wanted[0]).hasPrefix("Today "), "a capture from today says so")
+        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
+        check(ShotWords.when(noon.addingTimeInterval(-86_400), now: noon).hasPrefix("Yesterday 12:00"), "one from the day before says yesterday")
+        check(!ShotWords.when(noon.addingTimeInterval(-86_400 * 9), now: noon).contains("day"), "an older one gives its date")
+
+        // Taking one out chooses its neighbour; the files go with it.
+        let second = wanted[1].id
+        library.selected = second
+        library.remove(second)
+        library.flush()
+        check(library.shot(second) == nil && library.selected == wanted[2].id, "a deleted capture is gone and the next one is chosen")
+        check(!FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(second).png").path), "and so is its file")
+
+        // The limit.
+        Preferences.shared.historyLimit = 20
+        let small = plain(40, 30)
+        for index in 0..<24 { library.add(small, mode: .area, source: "Test", scale: 2, date: Date().addingTimeInterval(Double(index))) }
+        library.flush()
+        check(library.shots.count == 20, "the history keeps as many captures as it is told to")
+        let pictures = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") && !$0.hasSuffix(".small.png") }
+        check(pictures.count == 20, "and no files of the ones it let go")
+        check(library.bytes > 0, "it knows how much room they take")
+        Preferences.shared.historyLimit = 50
+
+        library.clear()
+        library.flush()
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") }
+        check(library.shots.isEmpty && library.selected == nil && left.isEmpty, "clearing the history leaves nothing behind")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
+        check(files.count == 1, "but a file that was saved stays where it is")
+    }
+
+    // MARK: Drawing
+
+    private static func marks() {
+        let white = plain(400, 300)
+        var shot = Shot(mode: .area, width: 400, height: 300, scale: 2)
+        func drawn(_ marks: [Mark], on picture: CGImage? = nil, crop: CGRect? = nil) -> Pixels? {
+            shot.marks = marks
+            shot.crop = crop
+            return Pixels(Render.image(shot, picture: picture ?? white))
+        }
+        let red = Ink.red.rgb
+
+        if let pixels = drawn([]) {
+            check(pixels.width == 400 && pixels.height == 300 && pixels[200, 150].near(.white, by: 0), "a capture with nothing drawn on it is the capture")
+        }
+        if let pixels = drawn([Mark(kind: .line, a: CGPoint(x: 40, y: 150), b: CGPoint(x: 360, y: 150), ink: .red, weight: 2)]) {
+            check(pixels[200, 150].near(red) && pixels[200, 153].near(red) && pixels[200, 100].near(.white, by: 2), "a line is its colour along its length, five points wide")
+            check(!pixels[200, 164].near(red), "and no wider")
+        }
+        if let pixels = drawn([Mark(kind: .arrow, a: CGPoint(x: 40, y: 150), b: CGPoint(x: 360, y: 150), ink: .blue, weight: 2)]) {
+            let blue = Ink.blue.rgb
+            check(pixels[340, 150].near(blue) && pixels[330, 164].near(blue), "an arrow has a head wider than its shaft")
+            check(pixels[100, 150].near(blue) && !pixels[100, 164].near(blue) && !pixels[372, 150].near(blue), "its shaft is one even colour, and it ends where the drag ended")
+        }
+        if let pixels = drawn([Mark(kind: .box, a: CGPoint(x: 300, y: 200), b: CGPoint(x: 100, y: 80), ink: .green, weight: 1)]) {
+            let green = Ink.green.rgb
+            check(pixels[100, 140].near(green) && pixels[300, 140].near(green) && pixels[200, 80].near(green) && pixels[200, 200].near(green), "a box is drawn on all four sides, whichever way it was dragged")
+            check(pixels[200, 140].near(.white, by: 2), "and is empty inside")
+        }
+        // Marker pen: it colours a light page and leaves what is written on it readable.
+        let page = Dots.bitmap(size: CGSize(width: 400, height: 300), scale: 1) { context in
+            context.setFillColor(RGB.white.cg())
+            context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            context.setFillColor(RGB.black.cg())
+            context.fill(CGRect(x: 0, y: 140, width: 400, height: 20))
+        }!
+        if let pixels = drawn([Mark(kind: .highlight, a: CGPoint(x: 50, y: 100), b: CGPoint(x: 350, y: 200), ink: .yellow)], on: page) {
+            let paper = pixels[200, 120], ink = pixels[200, 150]
+            check(paper.r > 230 && paper.g > 200 && paper.b < 150, "marker pen turns a white page yellow")
+            check(ink.r < 90 && ink.g < 90 && ink.b < 60, "and leaves black writing dark")
+            check(pixels[20, 120].near(.white, by: 0), "outside it nothing changes")
+        }
+        if let pixels = drawn([Mark(kind: .highlight, a: CGPoint(x: 50, y: 100), b: CGPoint(x: 350, y: 200), ink: .yellow)], on: plain(400, 300, RGB(0x1C1C1F))) {
+            let dark = pixels[200, 150]
+            check(dark.r > 50 && dark.g > 45 && dark.b < 40, "on a dark page marker pen still shows")
+        }
+        // Hidden parts.
+        let stripes = plain(400, 300, .white, stripes: true)
+        var hide = Mark(kind: .hide, a: CGPoint(x: 96, y: 72), b: CGPoint(x: 288, y: 216), weight: 2)
+        if let pixels = drawn([hide], on: stripes) {
+            let inside = [pixels[150, 120], pixels[151, 120], pixels[152, 120], pixels[153, 120]]
+            check(inside.allSatisfy { $0.r > 70 && $0.r < 185 }, "a hidden part is blocks of grey where the stripes were")
+            check(pixels[20, 120].r == 0 && pixels[22, 120].r == 255, "what is outside it stays sharp")
+            check(pixels[150, 120] == pixels[156, 120], "each block is one colour")
+        }
+        hide.style = .blur
+        if let pixels = drawn([hide], on: stripes) {
+            check(pixels[180, 140].r > 70 && pixels[180, 140].r < 185 && pixels[181, 140].r > 70 && pixels[181, 140].r < 185, "blurring smears the stripes into grey")
+        }
+        let secret = Dots.bitmap(size: CGSize(width: 400, height: 300), scale: 1) { context in
+            context.setFillColor(RGB.white.cg())
+            context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            ("4242 4242" as NSString).draw(at: CGPoint(x: 110, y: 120), withAttributes: [.font: NSFont.systemFont(ofSize: 36, weight: .bold), .foregroundColor: NSColor.black])
+            NSGraphicsContext.restoreGraphicsState()
+        }!
+        hide.style = .pixelate
+        hide.weight = 1
+        if let before = Pixels(secret), let pixels = drawn([hide], on: secret) {
+            var darkBefore = 0, darkAfter = 0
+            for y in 100..<180 { for x in 100..<288 {
+                if before[x, y].r < 60 { darkBefore += 1 }
+                if pixels[x, y].r < 60 { darkAfter += 1 }
+            } }
+            check(darkBefore > 500 && darkAfter == 0, "no stroke of hidden writing is left at its own darkness, even with the finest blocks")
+        }
+        // Steps and words.
+        if let pixels = drawn([Mark(kind: .step, a: CGPoint(x: 200, y: 150), b: CGPoint(x: 200, y: 150), ink: .violet, weight: 2, number: 1)]) {
+            let violet = Ink.violet.rgb
+            check(pixels[200 - 14, 150].near(violet) && pixels[200, 150 - 16].near(violet), "a step is a disc of its colour")
+            check(pixels[200, 150].near(.white, by: 12), "with its number written on it")
+            check(pixels[200 + 40, 150].near(.white, by: 2), "28 points across at the middle size")
+        }
+        let words = Mark(kind: .text, a: CGPoint(x: 60, y: 100), b: CGPoint(x: 60, y: 100), ink: .red, weight: 2, text: "Here\nand here")
+        let bounds = Render.bounds(words, scale: 2)
+        check(bounds.minX == 60 && bounds.minY == 100 && bounds.width > 150 && bounds.height > 80, "words take the room their lines need")
+        if let pixels = drawn([words]) {
+            var inked = 0
+            for y in Int(bounds.minY)..<Int(bounds.maxY) { for x in Int(bounds.minX)..<min(Int(bounds.maxX), 400) where pixels[x, y].near(red, by: 10) { inked += 1 } }
+            check(inked > 800, "and are written in their colour, inside that room")
+        }
+        check(Render.hit(words, at: CGPoint(x: 80, y: 120), scale: 2, slack: 4) && !Render.hit(words, at: CGPoint(x: 80, y: 260), scale: 2, slack: 4), "a click on words finds them")
+        // Order: what is drawn lies over what is hidden, whichever came first.
+        let over = Mark(kind: .line, a: CGPoint(x: 96, y: 144), b: CGPoint(x: 288, y: 144), ink: .red, weight: 2)
+        hide.weight = 2
+        if let pixels = drawn([over, hide], on: stripes) {
+            check(pixels[190, 144].near(red), "a line drawn before a part was hidden still lies over it")
+        }
+        // Cropping.
+        if let pixels = drawn([over], crop: CGRect(x: 96, y: 72, width: 192, height: 144)) {
+            check(pixels.width == 192 && pixels.height == 144 && pixels[96, 72].near(red), "a cropped capture is the kept part, with its marks where they were")
+        }
+        // Where the pointer finds a mark.
+        let line = Mark(kind: .line, a: CGPoint(x: 0, y: 0), b: CGPoint(x: 100, y: 0), ink: .red, weight: 1)
+        check(Render.hit(line, at: CGPoint(x: 50, y: 5), scale: 2, slack: 6) && !Render.hit(line, at: CGPoint(x: 50, y: 20), scale: 2, slack: 6) && !Render.hit(line, at: CGPoint(x: 120, y: 0), scale: 2, slack: 6), "a line is found along its length and not beyond its ends")
+        let box = Mark(kind: .box, a: CGPoint(x: 0, y: 0), b: CGPoint(x: 200, y: 200), ink: .red, weight: 1)
+        check(Render.hit(box, at: CGPoint(x: 2, y: 100), scale: 2, slack: 6) && !Render.hit(box, at: CGPoint(x: 100, y: 100), scale: 2, slack: 6), "a box is found on its edge, so what is inside it can still be clicked")
+        check(Render.handles(box).count == 4 && Render.handles(line).count == 2 && Render.handles(words).isEmpty, "a box has four corners to pull, a line two ends, words none")
+        check(Render.distance(CGPoint(x: 5, y: 5), CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0)) == 5, "distance to a stretch of line")
+    }
+
+    private static func files() {
+        let folder = App.home.appendingPathComponent("Files", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let clear = Trim.shadowed(plain(100, 60, RGB(0x30D158)), scale: 2) ?? plain(100, 60)
+        let png = folder.appendingPathComponent("a.png"), jpeg = folder.appendingPathComponent("a.jpg")
+        try? PictureFile.data(clear, format: .png, scale: 2)?.write(to: png)
+        try? PictureFile.data(clear, format: .jpeg, scale: 2)?.write(to: jpeg)
+        let backPNG = PictureFile.read(png), backJPEG = PictureFile.read(jpeg)
+        check(backPNG?.width == clear.width && backPNG?.height == clear.height && backPNG?.pixel(0, 0)?.a == 0, "a PNG keeps every pixel and what is clear")
+        check(PictureFile.dpi(png) == 144 && PictureFile.dpi(jpeg) == 144, "a file from a Retina screen says 144 dots an inch, so it opens at the size it had")
+        check(backJPEG?.width == clear.width && backJPEG?.pixel(0, 0)?.near(.white, by: 4) == true, "a JPEG has white where the picture was clear")
+        let one = PictureFile.data(plain(50, 50), format: .png, scale: 1)
+        try? one?.write(to: folder.appendingPathComponent("b.png"))
+        check(PictureFile.dpi(folder.appendingPathComponent("b.png")) == 72, "and one from a plain screen says 72")
+
+        let date = DateComponents(calendar: Calendar.current, year: 2026, month: 12, day: 6, hour: 14, minute: 3, second: 22).date ?? Date()
+        check(ShotWords.fileName(date) == "Dotsnap 2026-12-06 at 14.03.22", "a saved file is named for the app and the moment")
+        let free = Exporter.freeName("a", ext: "png", in: folder)
+        check(free.lastPathComponent == "a 2.png", "a name that is taken gets a number")
+        try? Data().write(to: free)
+        check(Exporter.freeName("a", ext: "png", in: folder).lastPathComponent == "a 3.png", "and the next one the next number")
+
+        // Saving, by hand.
+        let library = Library.shared
+        let shot = library.add(clear, mode: .window, source: "Charts", scale: 2, date: date)
+        let target = App.home.appendingPathComponent("Elsewhere", isDirectory: true)
+        guard case .success(let first) = Exporter.save(shot.id, to: target) else { check(false, "a capture can be saved"); return }
+        check(first.lastPathComponent == "Dotsnap 2026-12-06 at 14.03.22.png" && PictureFile.read(first)?.width == clear.width, "a capture is saved whole, in a folder that is made if need be")
+        guard case .success(let again) = Exporter.save(shot.id, format: .jpeg, to: target) else { check(false, "a capture can be saved as JPEG"); return }
+        guard case .success(let third) = Exporter.save(shot.id, to: target) else { check(false, "a capture can be saved twice"); return }
+        check(again.pathExtension == "jpg" && third.lastPathComponent.hasSuffix("at 14.03.22 2.png"), "saved again it never writes over the first")
+        let blocked = folder.appendingPathComponent("b.png").appendingPathComponent("inside")
+        if case .failure(.folder) = Exporter.save(shot.id, to: blocked) { check(true, "a folder that cannot be made is said so") } else { check(false, "a folder that cannot be made is said so") }
+        if case .failure(.nothing) = Exporter.save("no-such-capture") { check(true, "a capture that is gone cannot be saved") } else { check(false, "a capture that is gone cannot be saved") }
+
+        // Dragging out.
+        let dragged = Exporter.dragFile(shot.id)
+        check(dragged.map { $0.path.hasPrefix(Exporter.dragFolder.path) && FileManager.default.fileExists(atPath: $0.path) } == true, "a capture that is dragged out is a file in the app's own folder")
+        let item = DragSource.shared.item(for: shot.id, frame: CGRect(x: 0, y: 0, width: 60, height: 40))
+        check(item != nil, "and the drag carries that file")
+        Exporter.emptyDragFolder()
+        check(!FileManager.default.fileExists(atPath: Exporter.dragFolder.path), "the files made for dragging are cleared away at the next launch")
+        check(Exporter.folderWords(URL(fileURLWithPath: "/tmp/Screenshots")) == "Screenshots", "a folder is named by its last part")
+        check(Clipboard.copy(shot.id) && clipboardSize() == CGSize(width: clear.width, height: clear.height), "a capture is copied with what is drawn on it")
+        library.remove(shot.id)
+    }
+
+    // MARK: The editor
+
+    private static func editorModel() {
+        let picture = plain(800, 600)
+        let shot = Library.shared.add(picture, mode: .area, source: "Test", scale: 2)
+        let editor = Editor(shot: shot, picture: picture, veil: Veil(picture))
+        var changes = 0
+        editor.changed = { changes += 1 }
+        check(editor.tool == .arrow && !editor.canUndo && !editor.canRedo, "a capture opens on the arrow, with nothing to undo")
+        var arrow = editor.newMark(.arrow, at: CGPoint(x: 10, y: 10))
+        arrow.b = CGPoint(x: 200, y: 100)
+        editor.add(arrow)
+        editor.commit()
+        check(editor.shot.marks.count == 1 && editor.canUndo && changes > 0, "a mark that is drawn can be undone")
+        check(Library.shared.shot(shot.id)?.marks.count == 1, "and is kept with the capture at once")
+        editor.selected = arrow.id
+        editor.ink = .green
+        check(editor.chosenMark?.ink == .green && Preferences.shared.ink == .green, "a new colour recolours the chosen mark, and the next mark starts with it")
+        editor.weight = 3
+        check(editor.chosenMark?.weight == 3, "and so does a new weight")
+        editor.selected = nil
+        editor.ink = .red
+        check(editor.shot.marks[0].ink == .green, "with nothing chosen, a colour changes no mark")
+        editor.selected = arrow.id
+        check(editor.ink == .green && editor.weight == 3, "choosing a mark shows its colour and weight")
+        check(editor.newMark(.step, at: .zero).number == 1, "the first step is 1")
+        editor.add(editor.newMark(.step, at: CGPoint(x: 50, y: 50)))
+        editor.add(editor.newMark(.step, at: CGPoint(x: 150, y: 50)))
+        editor.commit()
+        check(editor.shot.marks.filter { $0.kind == .step }.map(\.number) == [1, 2] && editor.shot.nextStep == 3, "steps count up")
+        editor.undo()
+        check(editor.shot.marks.count == 1 && editor.canRedo, "undo goes back one thing that was done")
+        editor.redo()
+        check(editor.shot.marks.count == 3 && !editor.canRedo, "redo brings it back")
+        editor.undo()
+        editor.add(editor.newMark(.box, at: .zero))
+        editor.commit()
+        check(!editor.canRedo, "something new after an undo ends the way forward")
+        let hidden = Mark(kind: .hide, a: CGPoint(x: 0, y: 0), b: CGPoint(x: 400, y: 400))
+        let pen = Mark(kind: .highlight, a: CGPoint(x: 0, y: 0), b: CGPoint(x: 400, y: 400), ink: .yellow)
+        let dot = Mark(kind: .step, a: CGPoint(x: 300, y: 300), b: CGPoint(x: 300, y: 300), number: 9)
+        editor.add(dot); editor.add(pen); editor.add(hidden)
+        check(editor.mark(at: CGPoint(x: 300, y: 300), slack: 4)?.id == dot.id, "a click finds what is drawn before the marker pen under it")
+        check(editor.mark(at: CGPoint(x: 350, y: 380), slack: 4)?.id == pen.id, "and marker pen before a hidden part")
+        editor.remove(pen.id)
+        check(editor.mark(at: CGPoint(x: 350, y: 380), slack: 4)?.id == hidden.id, "and a hidden part when nothing else is there")
+        editor.selected = hidden.id
+        editor.hideStyle = .blur
+        check(editor.chosenMark?.style == .blur, "a hidden part can be turned from blocks to a blur")
+        editor.tool = .crop
+        check(editor.cropDraft == editor.shot.full, "cropping starts with the whole picture")
+        editor.cropDraft = CGRect(x: 100, y: 50, width: 400, height: 300)
+        editor.applyCrop()
+        check(editor.shot.crop == CGRect(x: 100, y: 50, width: 400, height: 300) && editor.tool == .select, "a crop keeps the tried-out rectangle")
+        check(editor.rendered().map { $0.width == 400 && $0.height == 300 } == true && editor.shot.sizeWords == "400 × 300", "the picture is then that size")
+        check(Library.shared.picture(shot.id).map { $0.width == 800 } == true, "but the capture itself is never cut: the rest can come back")
+        editor.tool = .crop
+        editor.cropDraft = editor.shot.full
+        editor.applyCrop()
+        check(editor.shot.crop == nil, "choosing the whole picture again takes the crop off")
+        editor.clearMarks()
+        check(editor.shot.marks.isEmpty && editor.selected == nil, "all marks can be taken off at once")
+        editor.undo()
+        check(!editor.shot.marks.isEmpty, "and that can be undone too")
+        Library.shared.remove(shot.id)
+    }
+
+    private static func canvas() {
+        let library = Library.shared
+        let shot = library.add(plain(800, 600), mode: .area, source: "Test", scale: 2)
+        let main = MainWindow.shared
+        main.edit(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+        let pane = main.root.editor
+        let canvas = pane.canvas
+        guard let editor = pane.editor else { check(false, "the window opens a capture to draw on"); return }
+        check(main.isOpen && main.window.frame.origin.x < -10_000, "in a scratch home the window is far off screen")
+        check(!pane.isHidden && main.root.empty.isHidden && editor.shot.id == shot.id, "the chosen capture is the one being drawn on")
+        check(canvas.zoom == 0.5 && canvas.sheetFrame.size == CGSize(width: 400, height: 300), "a capture is shown at the size it had on screen, never larger")
+        let there = canvas.toView(CGPoint(x: 123, y: 456))
+        check(near(canvas.toPicture(there), CGPoint(x: 123, y: 456), 0.01), "a place in the picture and in the view are the same place")
+        func view(_ x: CGFloat, _ y: CGFloat) -> CGPoint { canvas.toView(CGPoint(x: x, y: y)) }
+        func stroke(_ from: CGPoint, _ to: CGPoint, shift: Bool = false) {
+            canvas.press(at: from)
+            canvas.drag(to: to, shift: shift)
+            canvas.release()
+        }
+
+        // A box, drawn, moved, reshaped, nudged, deleted and brought back.
+        check(canvas.key("b", code: 11) && editor.tool == .box && pane.tools[.box]?.isOn == true, "B chooses the box, and the tool bar shows it")
+        stroke(view(100, 100), view(300, 200))
+        var box = editor.shot.marks.last
+        check(editor.shot.marks.count == 1 && box?.kind == .box && near(box?.a ?? .zero, CGPoint(x: 100, y: 100)) && near(box?.b ?? .zero, CGPoint(x: 300, y: 200)), "a drag draws a box between its ends")
+        check(editor.selected == box?.id && box?.ink == editor.ink, "the new mark is chosen and has the colour in use")
+        stroke(view(100, 150), view(120, 160))
+        box = editor.chosenMark
+        check(editor.shot.marks.count == 1 && near(box?.a ?? .zero, CGPoint(x: 120, y: 110)) && near(box?.b ?? .zero, CGPoint(x: 320, y: 210)), "the mark just drawn can be dragged without changing tools")
+        stroke(view(320, 210), view(400, 300))
+        box = editor.chosenMark
+        check(near(box?.a ?? .zero, CGPoint(x: 120, y: 110)) && near(box?.b ?? .zero, CGPoint(x: 400, y: 300)), "a corner can be pulled to reshape it")
+        canvas.key("", code: 124)
+        canvas.key("", code: 125, modifiers: [.shift])
+        box = editor.chosenMark
+        check(near(box?.a ?? .zero, CGPoint(x: 122, y: 130), 0.01), "the arrow keys move it a point, and ten with Shift")
+        stroke(view(600, 500), view(601, 500))
+        check(editor.shot.marks.count == 1, "a drag too short to mean anything leaves nothing")
+        editor.selected = box?.id
+        canvas.key("", code: 51)
+        check(editor.shot.marks.isEmpty && editor.selected == nil, "Delete takes the chosen mark off")
+        canvas.undo(nil)
+        check(editor.shot.marks.count == 1 && pane.undo.layer?.opacity == 1, "Undo brings it back")
+        canvas.redo(nil)
+        check(editor.shot.marks.isEmpty, "Redo takes it off again")
+        canvas.undo(nil)
+
+        // Lines and arrows, with Shift.
+        canvas.key("l", code: 37)
+        stroke(view(100, 400), view(300, 430), shift: true)
+        let line = editor.shot.marks.last
+        check(line?.kind == .line && abs((line?.b.y ?? 0) - (line?.a.y ?? 1)) < 0.5 && (line?.b.x ?? 0) > 290, "Shift keeps a line straight")
+        canvas.key("a", code: 0)
+        stroke(view(500, 100), view(650, 240), shift: true)
+        let arrow = editor.shot.marks.last
+        check(arrow?.kind == .arrow && abs(abs((arrow?.b.x ?? 0) - 500) - abs((arrow?.b.y ?? 0) - 100)) < 0.5, "and turns an arrow to the nearest of eight directions")
+        canvas.key("b", code: 11)
+        stroke(view(500, 400), view(560, 520), shift: true)
+        let square = editor.shot.marks.last
+        check(square.map { abs($0.rect.width - $0.rect.height) < 0.5 } == true, "Shift makes a box square")
+
+        // Steps.
+        canvas.key("n", code: 45)
+        for x in [600.0, 660.0, 720.0] {
+            canvas.press(at: view(x, 60))
+            canvas.release()
+        }
+        check(editor.shot.marks.filter { $0.kind == .step }.map(\.number) == [1, 2, 3], "three clicks with the step tool number 1, 2, 3")
+
+        // Words.
+        canvas.key("t", code: 17)
+        canvas.press(at: view(60, 520))
+        check(canvas.isTyping && pane.editor?.tool == .text, "a click with the text tool starts typing there")
+        canvas.type("Look here")
+        canvas.endTyping(keep: true)
+        let words = editor.shot.marks.last
+        check(!canvas.isTyping && words?.kind == .text && words?.text == "Look here" && editor.selected == words?.id, "Return makes the words a mark")
+        let count = editor.shot.marks.count
+        canvas.press(at: view(60, 300))
+        canvas.type("gone")
+        canvas.endTyping(keep: false)
+        check(editor.shot.marks.count == count, "Escape while typing leaves nothing")
+        canvas.press(at: view(60, 300))
+        canvas.endTyping(keep: true)
+        check(editor.shot.marks.count == count, "and so do no words at all")
+        canvas.key("v", code: 9)
+        if let words {
+            let middle = Render.bounds(words, scale: 2)
+            canvas.press(at: view(middle.midX, middle.midY), clicks: 2)
+            check(canvas.isTyping, "a double click on words opens them again")
+            canvas.type("Look there")
+            canvas.endTyping(keep: true)
+            check(editor.shot.marks.first { $0.id == words.id }?.text == "Look there" && editor.shot.marks.count == count, "and changes them in place")
+            canvas.press(at: view(middle.midX, middle.midY), clicks: 2)
+            canvas.type("")
+            canvas.endTyping(keep: true)
+            check(editor.shot.marks.count == count - 1, "words emptied out are taken off")
+        }
+
+        // Select: a click chooses, a click on nothing lets go, Escape too.
+        canvas.press(at: view(121, 200)); canvas.release()
+        check(editor.chosenMark?.kind == .box, "with the pointer tool a click on a mark chooses it")
+        check(pane.swatches[editor.chosenMark?.ink ?? .black]?.isOn == true, "and the tool bar shows its colour")
+        canvas.press(at: view(700, 560)); canvas.release()
+        check(editor.selected == nil, "a click on nothing lets go")
+        canvas.press(at: view(121, 200)); canvas.release()
+        canvas.key("", code: 53)
+        check(editor.selected == nil, "and so does Escape")
+
+        // Hiding: the colours give way to blocks or blur.
+        canvas.key("x", code: 7)
+        check(pane.style.isHidden == false && pane.swatches[.red]?.isHidden == true, "the hide tool shows its two ways in the colours' place")
+        stroke(view(200, 300), view(420, 380))
+        check(editor.shot.marks.last?.kind == .hide && editor.shot.marks.last?.style == editor.hideStyle, "a drag hides a part")
+        canvas.key("h", code: 4)
+        check(pane.style.isHidden && pane.swatches[.red]?.isHidden == false, "the colours come back with any other tool")
+        stroke(view(200, 420), view(420, 460))
+        check(editor.shot.marks.last?.kind == .highlight, "a drag with the marker pen highlights")
+
+        // Cropping by the corners.
+        let marksBefore = editor.shot.marks
+        canvas.key("c", code: 8)
+        main.root.layoutSubtreeIfNeeded()
+        check(editor.tool == .crop && !pane.apply.isHidden && !pane.reset.isHidden, "C starts cropping, with its two buttons")
+        stroke(view(0, 0), view(200, 100))
+        check(editor.cropDraft == CGRect(x: 200, y: 100, width: 600, height: 500), "a corner pulled in tries out a smaller picture")
+        stroke(view(800, 600), view(700, 500))
+        check(editor.cropDraft == CGRect(x: 200, y: 100, width: 500, height: 400), "and so does the opposite one")
+        stroke(view(400, 300), view(300, 250))
+        check(editor.cropDraft == CGRect(x: 100, y: 50, width: 500, height: 400), "the frame can be dragged as a whole")
+        stroke(view(300, 250), view(-400, -400))
+        check(editor.cropDraft == CGRect(x: 0, y: 0, width: 500, height: 400), "but not off the picture")
+        pane.reset.action?()
+        check(editor.cropDraft == editor.shot.full, "Whole Picture starts over")
+        stroke(view(0, 0), view(200, 100))
+        canvas.key("\r", code: 36)
+        main.root.layoutSubtreeIfNeeded()
+        check(editor.shot.crop == CGRect(x: 200, y: 100, width: 600, height: 500) && editor.tool == .select, "Return keeps the crop")
+        check(editor.shot.marks == marksBefore, "cropping moves no mark")
+        check(canvas.shown == CGRect(x: 200, y: 100, width: 600, height: 500) && canvas.sheetFrame.size == CGSize(width: 300, height: 250), "the picture is then shown cropped")
+        check(pane.status.display.text == "600 × 500", "and the dots over it give the new size")
+        check(EditorPane.facts(for: editor.shot).hasSuffix("cropped"), "the line under the name says it is cropped")
+        check(pane.moreItems().map(\.title).contains("Show the Whole Picture Again"), "the whole picture is one choice away")
+
+        // What is done with the picture.
+        Clipboard.board.clearContents()
+        pane.copyPicture()
+        check(clipboardSize() == CGSize(width: 600, height: 500) && pane.status.display.text == "COPIED", "Copy puts the cropped, marked picture on the clipboard and says so in dots")
+        pane.savePicture(nil)
+        check(pane.lastSaved.flatMap { PictureFile.read($0) }.map { $0.width == 600 && $0.height == 500 } == true && pane.status.display.text == "SAVED", "Save writes the same picture")
+        pane.savePicture(.jpeg)
+        check(pane.lastSaved?.pathExtension == "jpg", "or a JPEG when asked")
+        let dragsBefore = DragSource.shared.started
+        if let event = NSEvent.mouseEvent(with: .leftMouseDragged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+            pane.grip.onDrag?(event)
+        }
+        check(DragSource.shared.started == dragsBefore + 1, "the grip starts a drag of the picture as a file")
+        let rendered = Pixels(editor.rendered())
+        let copy = Pixels(library.rendered(shot.id))
+        check(rendered != nil && rendered?.bytes == copy?.bytes, "what the editor shows and what is copied and saved are the same pixels")
+        check(library.thumb(shot.id).map { $0.width == 320 && $0.height == 267 } == true, "the small picture in the list is the cropped one")
+
+        // The list beside it.
+        let sidebar = main.root.sidebar
+        let other = library.add(plain(300, 200, RGB(0x30D158)), mode: .window, source: "Charts", scale: 2)
+        main.root.layoutSubtreeIfNeeded()
+        check(sidebar.rows.count == library.shots.count && sidebar.rows.first?.id == other.id && sidebar.rows.first?.selected == true, "a new capture is first in the list and chosen")
+        check(pane.editor?.shot.id == other.id && pane.editor?.tool == .arrow, "and open, on the arrow again")
+        sidebar.rows.last?.onClick?()
+        check(library.selected == shot.id && pane.editor?.shot.id == shot.id && pane.editor?.shot.crop != nil, "a click on a row opens that capture as it was left")
+        check(sidebar.menu(for: shot.id).items.map(\.title) == ["Copy", "Save", "Pin", "", "Delete"], "a row's menu copies, saves, pins and deletes")
+        (sidebar.menu(for: other.id).items.last as? ActionItem)?.fire()
+        check(library.shot(other.id) == nil && sidebar.rows.count == library.shots.count, "Delete takes the capture out of the list")
+
+        // The smallest window still has room for everything.
+        let frame = main.window.frame
+        main.window.setFrame(CGRect(origin: frame.origin, size: MainWindow.smallest), display: true)
+        main.root.layoutSubtreeIfNeeded()
+        let lastWeight = pane.weights.last?.frame.maxX ?? 0
+        check(lastWeight > 0 && lastWeight + 8 <= pane.undo.frame.minX, "at its smallest the tool bar's tools and its undo do not meet")
+        pane.editor?.tool = .hide
+        main.root.layoutSubtreeIfNeeded()
+        check(pane.style.frame.maxX + 8 <= pane.undo.frame.minX, "nor with the hide tool chosen")
+        check(pane.copy.frame.minX > 200 && (pane.status.isHidden || pane.status.frame.minX > 150), "and the buttons over the picture leave the name readable")
+        pane.editor?.tool = .select
+        main.window.setFrame(frame, display: true)
+        main.root.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: Pins and the corner
+
+    private static func pins() {
+        let library = Library.shared
+        let controller = PinController.shared
+        guard let shot = library.shots.first else { check(false, "there is a capture to pin"); return }
+        let view = controller.pin(shot.id)
+        check(controller.pins.count == 1 && view?.natural == CGSize(width: 300, height: 250), "a pinned capture floats at the size it had on screen")
+        check(view?.picture.width == 600 && view?.seeThrough == false, "it is the picture as it now looks, cropped and marked")
+        let pin = controller.pins.first
+        check(pin?.window.level == .floating && pin?.window.isVisible == true, "above every other window")
+        check((pin?.window.frame.origin.x ?? 0) < -10_000, "and in a scratch home far off screen")
+        check(pin?.window.collectionBehavior.contains(.canJoinAllSpaces) == true, "it follows to every Space")
+        if let view {
+            controller.zoom(view, to: 0.5)
+            check(pin?.window.frame.size == CGSize(width: 150, height: 125) && controller.pins.first?.zoom == 0.5, "it can be made half the size")
+            controller.zoom(view, by: 100)
+            check(controller.pins.first?.zoom == PinController.largest, "and no more than four times")
+            controller.zoom(view, to: 0.0001)
+            check(controller.pins.first?.zoom == PinController.smallest, "nor less than a fifth")
+            let titles = controller.menu(for: view).items.map(\.title)
+            check(titles == ["Copy", "Save", "Open in Dotsnap", "", "Full Size", "Half Size", "", "Close", "Close All Pins"], "its menu copies, saves, opens, resizes and closes")
+            Clipboard.board.clearContents()
+            (controller.menu(for: view).items.first as? ActionItem)?.fire()
+            check(clipboardSize() == CGSize(width: 600, height: 500), "Copy copies the pinned picture")
+            check(view.close.isHidden, "its close button is out of the way")
+            view.setHovering(true)
+            check(!view.close.isHidden, "until the pointer is on it")
+        }
+        // A change after pinning leaves the pin as it was: it is a picture, not a view of the capture.
+        let window = Trim.shadowed(plain(200, 100), scale: 2) ?? plain(200, 100)
+        let second = library.add(window, mode: .window, source: "Notes", scale: 2)
+        let clear = controller.pin(second.id)
+        check(controller.pins.count == 2 && clear?.seeThrough == true && controller.pins.last?.window.hasShadow == false, "a window pinned with its own shadow gets no second one")
+        check(controller.windowNumbers.count == 2, "each pin is a window of its own")
+        let hidden = LiveScreen.hidden()
+        check(hidden.contains(UInt32(MainWindow.shared.window.windowNumber)) && hidden.isDisjoint(with: controller.windowNumbers), "a capture of the screen leaves the app's window out and pinned pictures in")
+        check(controller.pin("no-such-capture") == nil && controller.pins.count == 2, "what is gone cannot be pinned")
+        if let clear { controller.close(clear) }
+        check(controller.pins.count == 1, "a pin closes by itself")
+        controller.closeAll()
+        check(controller.pins.isEmpty, "or all at once")
+        library.remove(second.id)
+        // Pin from the editor.
+        MainWindow.shared.root.editor.pinPicture()
+        check(controller.pins.count == 1 && MainWindow.shared.root.editor.status.display.text == "PINNED", "the Pin button pins the open capture")
+        controller.closeAll()
+    }
+
+    private static func card() async {
+        let library = Library.shared
+        let corner = CardController.shared
+        MainWindow.shared.close()
+        await until { !MainWindow.shared.isOpen }
+        let shot = await Capturer.run(.screen)
+        guard let shot, let view = corner.view else { check(false, "a capture taken with the window closed shows in the corner"); return }
+        check(view.id == shot.id && corner.windowNumber != nil, "a capture taken with the window closed shows in the corner")
+        check(view.frame.width <= CornerCard.longest + CornerCard.padding * 2 && view.frame.height <= CornerCard.tallest + CornerCard.padding * 2, "small enough to be out of the way")
+        check(view.copy.isHidden && view.save.isHidden && view.pin.isHidden, "it is only the picture")
+        view.setHovering(true)
+        check(!view.copy.isHidden && !view.save.isHidden && !view.pin.isHidden && !view.close.isHidden, "until the pointer is on it: then it offers copy, save, pin and close")
+        Clipboard.board.clearContents()
+        view.copy.action?()
+        check(view.said == "COPIED" && clipboardSize() == CGSize(width: 2880, height: 1800), "Copy copies and says so")
+        let folder = Preferences.shared.saveFolder
+        let before = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).count
+        view.save.action?()
+        check(view.said == "SAVED" && ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).count == before + 1, "Save saves and says so")
+        let drags = DragSource.shared.started
+        if let event = NSEvent.mouseEvent(with: .leftMouseDragged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+            view.onDrag(event)
+        }
+        check(DragSource.shared.started == drags + 1, "it can be dragged out as a file")
+        check(LiveScreen.hidden().contains(corner.windowNumber ?? 0), "it is never in the next capture")
+        view.pin.action?()
+        check(!corner.isShowing && PinController.shared.pins.count == 1, "Pin pins the capture and puts the card away")
+        PinController.shared.closeAll()
+
+        let next = await Capturer.run(.screen)
+        check(corner.view?.id == next?.id, "the next capture takes the card's place")
+        corner.view?.onOpen()
+        check(!corner.isShowing && MainWindow.shared.isOpen && library.selected == next?.id && MainWindow.shared.root.pane == .capture, "a click on it opens the capture to draw on")
+        _ = await Capturer.run(.screen)
+        check(!corner.isShowing, "with the window open the capture is already in view, so no card")
+        corner.show(shot)
+        corner.view?.close.action?()
+        check(!corner.isShowing, "the card's own button closes it")
+    }
+
+    // MARK: The window
+
+    private static func windowAndSettings() {
+        let main = MainWindow.shared
+        let root = main.root
+        let library = Library.shared
+        main.show(.settings)
+        root.layoutSubtreeIfNeeded()
+        check(root.pane == .settings && !root.settings.isHidden && root.editor.isHidden && root.sidebar.settings.isOn, "the gear shows the settings in the picture's place")
+        let settings = root.settings
+        check(settings.copies.isOn && !settings.saves.isOn && settings.card.isOn && settings.shadows.isOn && settings.updates.isOn, "the switches show the choices")
+        settings.saves.press()
+        settings.copies.press()
+        check(Preferences.shared.savesAfterCapture && !Preferences.shared.copiesAfterCapture, "a switch changes its choice at once")
+        settings.saves.press()
+        settings.copies.press()
+        settings.shadows.press()
+        check(!Preferences.shared.windowShadow, "the shadow has its switch")
+        settings.shadows.press()
+        settings.card.press()
+        check(!Preferences.shared.showsCard, "and so does the corner")
+        settings.card.press()
+        settings.updates.press()
+        check(!Preferences.shared.checksForUpdates, "looking for updates can be switched off")
+        settings.updates.press()
+        check(settings.format.title == "PNG" && settings.folder.title == "Saved" && settings.keep.title == "50 captures", "the kind of file, the folder and the number kept are shown")
+        check(settings.fields.count == 3 && settings.fields[.window]?.words == "⌥⇧⌘2", "each way to capture has its shortcut field")
+        Hotkeys.pretendTaken = [CaptureMode.window.defaultShortcut]
+        Hotkeys.apply()
+        root.layoutSubtreeIfNeeded()
+        check(Hotkeys.standing[.window] == .taken, "a shortcut another app has is marked")
+        Hotkeys.pretendTaken = []
+        Hotkeys.apply()
+        AppMenu.choose(.amber)
+        check(Look.accent == Accent.amber.rgb && Preferences.shared.accent == .amber, "the dots can be lit in another colour")
+        AppMenu.choose(.violet)
+        check(library.shots.count >= 3, "there are captures to clear")
+        settings.clearAll.action?()
+        root.layoutSubtreeIfNeeded()
+        check(library.shots.isEmpty && !settings.clearAll.isEnabled, "Clear History empties the history")
+        settings.done.action?()
+        check(root.pane == .capture && !root.empty.isHidden && root.editor.isHidden, "with nothing captured the window says how to start")
+        check(root.sidebar.rows.isEmpty, "and the list is empty")
+
+        // The menus.
+        let menu = AppMenu.build()
+        let titles = menu.items.map(\.title)
+        check(Array(titles.prefix(3)) == ["Capture Area", "Capture Window", "Capture Whole Screen"], "the menu bar item starts with the three ways to capture")
+        check(titles.contains("Copy Last Capture") && titles.contains("Pin Last Capture") && titles.contains("Open Dotsnap") && titles.contains("Open at Login") && titles.last == "Quit Dotsnap", "then the newest capture, the app and its choices")
+        check(menu.items.first { $0.title == "Copy Last Capture" }?.isEnabled == false, "with nothing captured there is nothing to copy")
+        check(menu.items.first { $0.title == "Colour" }?.submenu?.items.count == 6, "six colours")
+        let shot = library.add(plain(200, 100), mode: .area, source: "Test", scale: 2)
+        let filled = AppMenu.build()
+        check(filled.items.first { $0.title == "Copy Last Capture" }?.isEnabled == true, "with one there is")
+        (filled.items.first { $0.title == "Pin Last Capture" } as? ActionItem)?.fire()
+        check(PinController.shared.pins.count == 1 && AppMenu.build().items.contains { $0.title == "Close All Pins" }, "pinned from the menu, and closed from it")
+        (AppMenu.build().items.first { $0.title == "Close All Pins" } as? ActionItem)?.fire()
+        check(PinController.shared.pins.isEmpty, "all pins are closed")
+        main.edit(shot.id)
+        let capture = AppDelegate.captureItems()
+        check(capture.first?.title == "Save" && capture.first?.isEnabled == true && capture.contains { $0.title == "Crop" }, "the Capture menu saves, pins and chooses tools for the open capture")
+        (capture.first { $0.title == "Box" } as? ActionItem)?.fire()
+        check(root.editor.editor?.tool == .box, "a tool chosen from the menu is chosen")
+        check(NSApp.mainMenu?.items.map(\.title) == ["Dotsnap", "File", "Edit", "Capture", "Window"], "the menu bar has the app's five menus")
+        check(StatusItemController.shared.item == nil, "a scratch home puts nothing in the menu bar")
+        let icon = StatusItemController.icon()
+        check(icon.isTemplate && icon.size == CGSize(width: 18, height: 18), "the menu bar picture is a template the menu bar inks")
+        main.close()
+        check(!main.isOpen, "the window closes")
+    }
+
+    private static func permission() async {
+        guard let source else { return }
+        let library = Library.shared
+        let before = (library.shots.count, source.grabs)
+        Permission.override = .denied
+        MainWindow.shared.close()
+        let shot = await Capturer.run(.screen)
+        check(shot == nil && library.shots.count == before.0 && source.grabs == before.1, "when macOS has said no, nothing is captured and nothing is tried")
+        check(MainWindow.shared.isOpen && MainWindow.shared.root.pane == .permission && !MainWindow.shared.root.permission.isHidden, "the window says so, and where the switch is")
+        let area = await Capturer.run(.area)
+        check(area == nil && !OverlayController.shared.isOpen, "no choosing is shown either")
+        check(Permission.requests == 0, "and macOS is not asked by itself")
+        let pane = MainWindow.shared.root.permission
+        check(pane.ask.title == "Ask macOS" && !pane.open.isHidden, "there is a button to ask, and one for System Settings")
+        pane.ask.action?()
+        check(Permission.requests == 1 && pane.ask.title == "Open System Settings" && pane.open.isHidden, "only that button asks, once; after that it leads to System Settings")
+        var refused = false
+        do { _ = try await source.grab(MadeUpScreen.screen) } catch { if case CaptureError.notAllowed = error { refused = true } }
+        check(refused, "the screen itself refuses too")
+        Permission.override = nil
+        pane.onDone()
+        check(MainWindow.shared.root.pane == .capture, "once allowed, the window goes back to the captures")
+        let after = await Capturer.run(.screen)
+        check(after != nil, "and captures work again")
+        CardController.shared.dismiss()
+        MainWindow.shared.close()
+    }
+
+    private static func timing() {
+        let screen = MadeUpScreen()
+        let picture = screen.whole()
+        var shot = Shot(mode: .screen, width: picture.width, height: picture.height, scale: 2)
+        shot.marks = Demo.browserMarks()
+        let veil = Veil(picture)
+        _ = Render.image(shot, picture: picture, veil: veil)
+        let start = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<5 { _ = Render.image(shot, picture: picture, veil: veil) }
+        let each = (CFAbsoluteTimeGetCurrent() - start) / 5 * 1000
+        print(String(format: "     a whole screen with seven marks is drawn in %.1f ms", each))
+        check(each < 400, "a whole screen with marks is drawn at full size in well under half a second")
+        let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 900, height: 600))
+        let editor = Editor(shot: shot, picture: picture, veil: veil)
+        canvas.editor = editor
+        canvas.layoutSubtreeIfNeeded()
+        canvas.redraw()
+        let begin = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<20 { canvas.redraw() }
+        let frame = (CFAbsoluteTimeGetCurrent() - begin) / 20 * 1000
+        print(String(format: "     the picture in the window is redrawn in %.2f ms", frame))
+        check(frame < 12, "while drawing, the picture in the window is redrawn fast enough for every frame of a 60 Hz screen")
+    }
+
+    private static func nothingAsked() {
+        check(Permission.requests == 1, "macOS was asked about the screen only by the one button, which in a scratch home asks nothing")
+        check(LoginItem.requests == 0, "the login items were never touched")
+        check(Hotkeys.held == 0, "no key was taken from the Mac")
+        check(Clipboard.board.name != NSPasteboard.general.name, "the Mac's clipboard was never written")
+        check(NSApp.windows.filter(\.isVisible).allSatisfy { $0.frame.origin.x < -10_000 }, "no window is on a screen")
+        check((Screens.source as? MadeUpScreen) != nil, "every picture came from the made-up screen")
+        check(StatusItemController.shared.item == nil, "nothing was put in the menu bar")
+    }
+}
