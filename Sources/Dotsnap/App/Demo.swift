@@ -41,8 +41,11 @@ enum Demo {
 
     /// Fills the history as if a morning's work had been captured: a whole screen, two windows, an area, and
     /// last the browser's window with marks on it. `marks` is how many of those are on it; nil is all.
+    /// The time on the made-up screen's clock, today: pictures taken a minute apart then say the same.
+    nonisolated static var clock: Date { Calendar.current.date(bySettingHour: 9, minute: 41, second: 0, of: Date()) ?? Date() }
+
     @discardableResult
-    static func fill(marks: Int? = nil, now: Date = Date()) -> Shot {
+    static func fill(marks: Int? = nil, now: Date = Demo.clock) -> Shot {
         let screen = MadeUpScreen()
         let library = Library.shared
         let whole = screen.whole()
@@ -114,6 +117,8 @@ enum Demo {
     /// The made-up screen while a capture is being chosen: an area half dragged, or a window pointed at.
     private static func overlay() -> NSView {
         let screen = MadeUpScreen()
+        // For an area the chart is in front, so the drag goes round a whole window.
+        if scene != "window" { screen.stack = [MadeUpScreen.charts, MadeUpScreen.browser, MadeUpScreen.notes] }
         let controller = OverlayController.shared
         controller.present(mode: scene == "window" ? .window : .area, screens: [(MadeUpScreen.screen, screen.whole())], windows: screen.windows())
         let view = controller.views[0]
@@ -121,8 +126,8 @@ enum Demo {
             view.pointerMoved(to: CGPoint(x: 520, y: 640))
         } else {
             // The drag goes from above the chart's left to under its right.
-            let from = CGPoint(x: 72, y: 70), to = CGPoint(x: 742, y: 530)
-            let along = min(max(step ?? 0.82, 0), 1)
+            let from = CGPoint(x: 76, y: 74), to = CGPoint(x: 736, y: 524)
+            let along = min(max(step ?? 1, 0), 1)
             if step == 0 {
                 view.pointerMoved(to: from)
             } else {
