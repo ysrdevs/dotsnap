@@ -12,7 +12,14 @@ Press a shortcut, drag over what you want, and the picture is on the clipboard. 
 
 Download the latest disk image from [Releases](https://github.com/ysrdevs/dotsnap/releases/latest), open it and drag Dotsnap to Applications. It is signed and notarized.
 
-The first time you capture, macOS asks whether Dotsnap may record the screen. Switch it on in System Settings, under Privacy & Security, Screen & System Audio Recording.
+The first time it opens, Dotsnap shows the two things macOS will ask you about and what each is for:
+
+- **Screen recording**, which a capture needs. The switch is in System Settings, under Privacy & Security, Screen & System Audio Recording.
+- **The Desktop folder**, only if you save captures there.
+
+macOS asks nothing until you press Allow, and both are in Settings afterwards.
+
+![The welcome page: screen recording, which is needed, and the Desktop folder, which is optional, each with what it is for and an Allow button](docs/welcome.png)
 
 It keeps itself up to date: once a day it asks GitHub which version is the newest and shows what changed when there is a new one. A new version is installed only when you press Install, and only if macOS confirms it is Dotsnap, signed by its developer and notarized by Apple.
 

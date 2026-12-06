@@ -82,6 +82,7 @@ enum CoreSelfTest {
             return 1
         }
         kit()
+        check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
         geometry()
         madeUpScreen()
@@ -94,6 +95,7 @@ enum CoreSelfTest {
         pins()
         await card()
         windowAndSettings()
+        welcome()
         await permission()
         timing()
         nothingAsked()
@@ -984,6 +986,81 @@ enum CoreSelfTest {
         check(!main.isOpen, "the window closes")
     }
 
+    /// The page a new user sees first, and the same permissions in Settings.
+    private static func welcome() {
+        let main = MainWindow.shared
+        let root = main.root
+        check(Preferences.shared.welcomed && AppDelegate.firstPane == nil, "whoever has taken a capture needs no welcome any more")
+        Preferences.shared.welcomed = false
+        Permission.override = .denied
+        FolderAccess.override = .unasked
+        main.show(AppDelegate.firstPane)
+        root.layoutSubtreeIfNeeded()
+        let pane = root.welcome
+        check(root.pane == .welcome && !pane.isHidden && root.empty.isHidden && root.editor.isHidden && root.settings.isHidden, "the first time, the window says what macOS will ask about")
+        check(Permission.requests == 0 && FolderAccess.requests == 0, "showing it asks macOS nothing")
+        check(pane.screen.name.stringValue == "Screen recording" && pane.screen.need.stringValue == "NEEDED", "the screen is named, and said to be needed")
+        check(pane.folder.name.stringValue == "Desktop folder" && pane.folder.need.stringValue == "OPTIONAL", "the folder captures are saved in is named, and said to be optional")
+        check(pane.screen.why.stringValue.contains("only when you press") && pane.folder.why.stringValue.contains("save captures"), "each says what it is for")
+        check(pane.screen.control.words == "Allow" && pane.folder.control.words == "Allow" && !pane.screen.control.allowed && !pane.folder.control.allowed, "each has a button that allows it")
+        let frame = main.window.frame
+        for size in [MainWindow.smallest, CGSize(width: 1180, height: 760)] {
+            main.window.setFrame(CGRect(origin: frame.origin, size: size), display: true)
+            root.layoutSubtreeIfNeeded()
+            pane.layoutSubtreeIfNeeded()
+            let card = pane.screen.superview?.frame ?? .zero
+            let inside = pane.subviews.filter { !$0.isHidden }.allSatisfy { $0.frame.minY >= 16 && $0.frame.maxY <= pane.bounds.height - 16 } && pane.bounds.insetBy(dx: 20, dy: 0).contains(card)
+            let row = pane.screen
+            let apart = row.why.frame.maxX <= row.control.frame.minX && row.why.frame.maxY <= row.bounds.height && row.need.frame.maxX <= row.control.frame.minX
+            check(inside && apart, "the page fits a window of \(Int(size.width)) by \(Int(size.height)), with nothing over anything else")
+        }
+        main.window.setFrame(frame, display: true)
+        pane.screen.control.button.action?()
+        check(Permission.requests == 1 && FolderAccess.requests == 0 && pane.screen.control.words == "Open System Settings", "the screen's button asks macOS, once; after that it leads to System Settings")
+        pane.screen.control.button.action?()
+        check(Permission.requests == 1, "macOS is not asked a second time")
+        Permission.override = .granted
+        pane.refresh()
+        check(pane.screen.control.words == "Allowed" && pane.screen.control.button.isHidden && pane.screen.control.allowed, "once macOS says yes, the page says Allowed")
+        pane.folder.control.button.action?()
+        check(FolderAccess.requests == 1 && Permission.requests == 1, "the folder's button asks about the folder, and nothing else")
+        FolderAccess.override = .granted
+        pane.refresh()
+        check(pane.folder.control.words == "Allowed" && pane.folder.control.allowed, "a yes shows there too")
+        FolderAccess.override = .denied
+        pane.refresh()
+        check(pane.folder.control.words == "Not allowed, Open System Settings" && !pane.folder.control.allowed, "a no is said plainly, with the way to System Settings")
+        pane.folder.control.button.action?()
+        check(FolderAccess.requests == 1, "after a no, macOS is not asked again")
+        FolderAccess.override = .free
+        pane.refresh()
+        check(pane.folder.name.stringValue == "Save folder" && pane.folder.control.words == "Not needed" && pane.folder.control.allowed, "a folder macOS does not guard needs nothing, and the page says so")
+
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+        check(FolderAccess.guarded(desktop)?.name == "Desktop" && FolderAccess.guarded(desktop.appendingPathComponent("Shots/2026"))?.name == "Desktop", "the Desktop and folders inside it are known to be guarded")
+        check(FolderAccess.guarded(URL(fileURLWithPath: desktop.path + " Pictures")) == nil && FolderAccess.guarded(URL(fileURLWithPath: "/tmp/Shots")) == nil, "a folder beside it, or anywhere else, is not")
+
+        FolderAccess.override = .unasked
+        main.show(.settings)
+        root.layoutSubtreeIfNeeded()
+        let settings = root.settings
+        check(settings.screenAccess.words == "Allowed" && settings.folderAccess.words == "Allow", "Settings shows the same two, and where each stands")
+        Permission.override = .denied
+        FolderAccess.override = .denied
+        settings.refresh()
+        check(settings.screenAccess.words == "Open System Settings" && settings.folderAccess.words == "Not allowed, Open System Settings", "and follows what macOS says")
+        check(Permission.requests == 1 && FolderAccess.requests == 1, "looking at Settings asks macOS nothing")
+
+        main.show(.welcome)
+        pane.start.action?()
+        check(Preferences.shared.welcomed && root.pane == .capture && pane.isHidden, "Get Started is remembered, and the window goes on to the captures")
+        Permission.override = nil
+        FolderAccess.override = nil
+        // As on a Mac that was never asked, for the checks that follow.
+        Preferences.shared.setNote(nil, for: "askedScreen")
+        main.close()
+    }
+
     private static func permission() async {
         guard let source else { return }
         let library = Library.shared
@@ -995,11 +1072,11 @@ enum CoreSelfTest {
         check(MainWindow.shared.isOpen && MainWindow.shared.root.pane == .permission && !MainWindow.shared.root.permission.isHidden, "the window says so, and where the switch is")
         let area = await Capturer.run(.area)
         check(area == nil && !OverlayController.shared.isOpen, "no choosing is shown either")
-        check(Permission.requests == 0, "and macOS is not asked by itself")
+        check(Permission.requests == 1, "and macOS is not asked by itself")
         let pane = MainWindow.shared.root.permission
         check(pane.ask.title == "Ask macOS" && !pane.open.isHidden, "there is a button to ask, and one for System Settings")
         pane.ask.action?()
-        check(Permission.requests == 1 && pane.ask.title == "Open System Settings" && pane.open.isHidden, "only that button asks, once; after that it leads to System Settings")
+        check(Permission.requests == 2 && pane.ask.title == "Open System Settings" && pane.open.isHidden, "only that button asks, once; after that it leads to System Settings")
         var refused = false
         do { _ = try await source.grab(MadeUpScreen.screen) } catch { if case CaptureError.notAllowed = error { refused = true } }
         check(refused, "the screen itself refuses too")
@@ -1037,7 +1114,8 @@ enum CoreSelfTest {
     }
 
     private static func nothingAsked() {
-        check(Permission.requests == 1, "macOS was asked about the screen only by the one button, which in a scratch home asks nothing")
+        check(Permission.requests == 2, "macOS was asked about the screen only by its two buttons, which in a scratch home ask nothing")
+        check(FolderAccess.requests == 1, "and about a folder only by its button, which in a scratch home asks nothing either")
         check(LoginItem.requests == 0, "the login items were never touched")
         check(Hotkeys.held == 0, "no key was taken from the Mac")
         check(Clipboard.board.name != NSPasteboard.general.name, "the Mac's clipboard was never written")

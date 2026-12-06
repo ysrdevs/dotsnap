@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
+    /// What the window opens on: the welcome page until it was seen through, then wherever it was.
+    static var firstPane: RootView.Pane? { Preferences.shared.welcomed ? nil : .welcome }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         let atLogin = Self.openedAtLogin
@@ -24,7 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Hotkeys.apply()
         StatusItemController.shared.install()
         Updates.start()
-        if !atLogin { MainWindow.shared.show() }
+        // The first time, the window says what macOS will ask about and why. Nothing is asked until a button is pressed.
+        if !atLogin { MainWindow.shared.show(Self.firstPane) }
     }
 
     /// Joins the parts: what a shortcut does, what happens to a new capture, and which of the app's own
@@ -33,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Hotkeys.fire = { Capturer.start($0) }
         Capturer.needsPermission = { MainWindow.shared.show(.permission) }
         Capturer.taken = { shot, screen in
+            // Whoever has taken a capture needs no welcome any more.
+            if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
             // With the window open the capture is already in front of the user.
             if Preferences.shared.showsCard, !MainWindow.shared.isOpen { CardController.shared.show(shot, on: screen) }
         }

@@ -15,7 +15,7 @@ Sources/Dotsnap/
   Menu/     the menu bar item, its menu, open at login
   Model/    captures and marks, the history, settings, shortcuts, the clipboard and files
   Pin/      pinned pictures, and the small picture in the corner after a capture
-  Window/   the window: the list of captures, the open capture with its tools, settings
+  Window/   the window: the list of captures, the open capture with its tools, settings, the welcome page
   Update/   the daily look for a new version, the window that offers it, installing it
 Resources/  Info.plist and the icon
 Scripts/    build.sh, package.sh, identity.sh, the icon and the disk image's window
@@ -29,7 +29,9 @@ ScreenCaptureKit. `MadeUpScreen` draws a screen with three windows in code, for 
 
 `LiveScreen` takes single pictures with `SCScreenshotManager`. A screen is a filter of that display with the
 app's own windows left out (`LiveScreen.hidden`: every visible window of the app but the pinned pictures,
-which are there to be seen). A window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
+which are there to be seen), with the whole screen named as the part to take (`sourceRect`): left to itself
+the picture starts at the top left of whatever is in it, which the real screen showed with a lone window. A
+window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
 whole even where something covers it, with see-through corners. The pointer is never in a picture.
 
 `Capturer.capture` is one capture from start to finish:
@@ -106,12 +108,22 @@ as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has
 was clear becomes white. A drag out of the app is a PNG written into a `Dragged` folder of the app's own,
 which is emptied when the app opens.
 
-## Permission
+## Permissions
 
-macOS lets an app take pictures of the screen only after the user has switched it on in System Settings.
-`Permission.state` reads that (`CGPreflightScreenCaptureAccess`) and asks nothing. The question itself
-(`CGRequestScreenCaptureAccess`) is put only when the user presses Ask macOS on the pane that explains it,
-which is shown when a capture is tried without permission.
+macOS asks the user about two things, and the app never brings either question up by itself: each comes
+only when its button is pressed. The welcome page (`WelcomePane`, shown until Get Started is pressed or a
+capture is taken) and the Permissions card in Settings show both through the same `PermissionControl`.
+
+**The screen** is needed. `Permission.state` reads the answer (`CGPreflightScreenCaptureAccess`) and asks
+nothing. The question itself (`CGRequestScreenCaptureAccess`) is shown by macOS once, ever, so the app notes
+that it asked and the button leads to System Settings from then on. A capture tried without permission shows
+the pane that explains it. After the switch is flipped macOS may quit and reopen the app.
+
+**The folder captures are saved in** is optional, and matters only where that folder is the Desktop,
+Documents or Downloads, or inside one (`FolderAccess.guarded`). macOS cannot be asked what it will say
+without bringing its question up, so the answer is known only after it was asked: by the Allow button
+(`FolderAccess.ask`, which only opens the folder) or by the first save into it. From then on
+`FolderAccess.state` opens the folder to see. A save that macOS refuses says so, and where the switch is.
 
 ## Room for recording
 
@@ -144,7 +156,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
-made-up pointer, pins, the corner card, the window and settings, what happens without permission, how long
+made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
+what happens without permission, how long
 drawing takes, and at the end that nothing was asked of macOS.
 
 `update` covers versions, GitHub's answer, the notes, the update window's states, and an install on a copy in a
@@ -159,8 +172,11 @@ open -n -W --env DOTSNAP_HOME=/tmp/dotsnap-screen --stdout /tmp/dotsnap-screen.l
 
 It asks macOS for permission if there is none, which only the person at the Mac can answer. Then it puts up a
 small window of its own with four coloured squares and takes pictures of that window and nothing else: by
-itself, and as the only thing on its screen. It checks their size, scale and colours, the see-through corner,
-and an area cut from them. The pictures stay in the scratch folder.
+itself, and its screen with every other window left out, once alone and once on a backdrop of the check's own
+that sits under everything else. It checks their size, scale and colours, the see-through corner, and that a
+place on the screen is the same place in the picture. Only the part under the check's window is kept, in the
+scratch folder. With `--real-folder` added it also asks macOS about the Desktop folder the way the Allow
+button does: the folder is opened, and nothing in it is read or written.
 
 With `DOTSNAP_HOME` set the app shows a made-up screen, keeps its settings and captures in that folder, keeps
 its windows far off screen, uses a clipboard of its own, puts nothing in the menu bar, holds no shortcuts and
@@ -170,14 +186,16 @@ never asks macOS anything. Checks and pictures refuse to run without it.
 | --- | --- |
 | `DOTSNAP_HOME=<folder>` | A made-up screen, settings and captures in that folder, windows off screen, nothing asked of macOS |
 | `--real-screen` | With `DOTSNAP_HOME`: the real screen all the same, for the `screen` check |
-| `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `area`, `window`, `desk` |
+| `--real-folder` | With the `screen` check: macOS is asked about the Desktop folder too |
+| `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `welcome`, `area`, `window`, `desk` |
 | `DOTSNAP_STEP=<number>` | How far along the scene is: how many marks are drawn, or how far an area's drag has got from 0 to 1 |
 | `DOTSNAP_SIZE=1180x760` | The window's size in such a picture |
 | `DOTSNAP_CAPTURE_ICON=<png>` | A picture of the menu bar icon |
 | `DOTSNAP_BACKDROP=none` | The picture with nothing behind the window |
 | `DOTSNAP_UPDATE_DEMO=<state>` with `DOTSNAP_CAPTURE_UPDATE=<png>` | A picture of the update window with a made-up release |
 | `DOTSNAP_UPDATE_FEED=<json or address>` | A made-up answer in place of GitHub's |
-| `DOTSNAP_PERMISSION=granted`, `denied` | Stands in for macOS's answer in a scratch home |
+| `DOTSNAP_PERMISSION=granted`, `denied` | Stands in for macOS's answer about the screen in a scratch home |
+| `DOTSNAP_FILES=unasked`, `granted`, `denied`, `free` | The same for the folder captures are saved in |
 | `DOTSNAP_SET="key=value,…"` | Settings for one run, not saved |
 | `DOTSNAP_SCALE=2` | Pictures at that scale whatever the screen |
 | `DOTSNAP_STILL=1` | No motion, so a picture shows the settled state |

@@ -120,7 +120,8 @@ final class PermissionPane: FlippedView {
     let ask = PillButton("Ask macOS")
     let open = QuietButton("Open System Settings")
     var onDone: () -> Void = {}
-    private var asked = false
+    /// macOS shows its question once, ever: after that only System Settings can change the answer.
+    private var asked: Bool { Permission.wasAsked }
     private var watch: Timer?
 
     override init(frame: CGRect) {
@@ -137,7 +138,6 @@ final class PermissionPane: FlippedView {
             guard let self else { return }
             // macOS shows its question once. After that the switch is in System Settings.
             if self.asked { Permission.openSystemSettings() } else { Permission.ask() }
-            self.asked = true
             self.refresh()
         }
         open.action = { Permission.openSystemSettings() }
@@ -383,6 +383,9 @@ final class SettingsPane: FlippedView {
     private var loginRow: SettingRow?
     private var colourRow: SettingRow?
     private var colours: [Accent: Swatchlike] = [:]
+    let screenAccess = PermissionControl(.screen)
+    let folderAccess = PermissionControl(.folder)
+    private var folderRow: SettingRow?
 
     /// A round patch of one of the colours the app is lit in.
     final class Swatchlike: NSView {
@@ -489,6 +492,13 @@ final class SettingsPane: FlippedView {
         historyRow = space
         add("History", [history, space])
 
+        // What macOS has been asked, and what it said. Each button asks only when pressed.
+        let folderLine = SettingRow("Desktop folder", detail: "To save captures there", control: folderAccess)
+        folderRow = folderLine
+        add("Permissions", [SettingRow("Screen recording", detail: "To take a capture", control: screenAccess), folderLine])
+        screenAccess.onChange = { [weak self] in self?.needsLayout = true }
+        folderAccess.onChange = { [weak self] in self?.refresh() }
+
         login.onChange = { [weak self] on in
             if LoginItem.state == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
             self?.refresh()
@@ -551,6 +561,15 @@ final class SettingsPane: FlippedView {
         login.isOn = state != .off
         loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
         for (accent, swatch) in colours { swatch.isOn = preferences.accent == accent }
+        screenAccess.refresh()
+        folderAccess.refresh()
+        if let name = FolderAccess.name {
+            folderRow?.name.stringValue = "\(name) folder"
+            folderRow?.detail.stringValue = "To save captures there"
+        } else {
+            folderRow?.name.stringValue = "Save folder"
+            folderRow?.detail.stringValue = "This folder needs no permission"
+        }
         for (mode, field) in fields {
             field.redraw()
             let standing = Hotkeys.standing[mode] ?? Hotkeys.Standing.none
@@ -597,7 +616,7 @@ final class SettingsPane: FlippedView {
         let column = two ? ((bounds.width - inset * 2 - gap) / 2).rounded(.down) : bounds.width - inset * 2
         var heights: [CGFloat] = [0, 0]
         for (index, group) in groups.enumerated() {
-            let side = two ? (index == 1 || index == 4 ? 1 : 0) : 0
+            let side = two ? (index == 1 || index >= 4 ? 1 : 0) : 0
             let x = inset + CGFloat(side) * (column + gap)
             var y = heights[side]
             group.heading.frame = CGRect(x: x + 6, y: y + 4, width: column - 12, height: 13)

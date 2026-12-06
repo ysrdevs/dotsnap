@@ -84,10 +84,15 @@ enum Permission {
         return CGPreflightScreenCaptureAccess() ? .granted : .denied
     }
 
+    /// Whether macOS was asked before, in this run or an earlier one. It shows its question once: from then
+    /// on the switch is in System Settings.
+    static var wasAsked: Bool { Preferences.shared.note("askedScreen") as? Bool ?? false }
+
     /// Brings up macOS's own question, the first time. After a no it does nothing: the switch is in System
     /// Settings from then on.
     static func ask() {
         requests += 1
+        Preferences.shared.setNote(true, for: "askedScreen")
         guard App.scratchHome == nil || App.realScreen else { return }
         CGRequestScreenCaptureAccess()
     }
@@ -142,19 +147,24 @@ final class LiveScreen: ScreenSource {
         return try await take(SCContentFilter(display: display, excludingWindows: own), whole(screen))
     }
 
-    /// One screen with a single window on it and nothing else, not even the desktop. Only the screen check
-    /// uses it, on a window it puts up itself, so nothing of the Mac's own is ever in its pictures.
-    func grab(_ screen: ScreenInfo, only window: UInt32) async throws -> CGImage {
+    /// One screen the way a capture takes it, but with every window left out except the ones named: the
+    /// desktop, the menu bar and the Dock are windows too. Only the screen check uses it, on windows it puts
+    /// up itself.
+    func grab(_ screen: ScreenInfo, leavingOutAllBut windows: Set<UInt32>) async throws -> CGImage {
         let content = try await content()
         guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
-        guard let found = content.windows.first(where: { $0.windowID == window }) else { throw CaptureError.windowGone }
-        return try await take(SCContentFilter(display: display, including: [found]), whole(screen))
+        guard windows.allSatisfy({ id in content.windows.contains { $0.windowID == id } }) else { throw CaptureError.windowGone }
+        return try await take(SCContentFilter(display: display, excludingWindows: content.windows.filter { !windows.contains($0.windowID) }), whole(screen))
     }
 
     private func whole(_ screen: ScreenInfo) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = Int((screen.frame.width * screen.scale).rounded())
         configuration.height = Int((screen.frame.height * screen.scale).rounded())
+        // The whole screen, said outright. Left to itself the picture starts at the top left of whatever is
+        // in it, which is the screen's own corner only while something covers all of it (seen on the real
+        // screen: a lone window came out in the corner of the picture).
+        configuration.sourceRect = CGRect(origin: .zero, size: screen.frame.size)
         configuration.showsCursor = false
         configuration.captureResolution = .best
         return configuration

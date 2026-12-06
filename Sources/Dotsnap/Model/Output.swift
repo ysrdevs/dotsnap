@@ -34,12 +34,14 @@ enum Exporter {
         case nothing
         case folder(String)
         case write(String)
+        case notAllowed(String)
 
         var errorDescription: String? {
             switch self {
             case .nothing: return "There is no picture to save."
             case .folder(let path): return "The folder \(path) cannot be written to."
             case .write(let why): return "The file could not be written: \(why)"
+            case .notAllowed(let name): return "macOS has not allowed Dotsnap to put files in \(name). The switch is in System Settings, under Privacy & Security, Files and Folders."
             }
         }
     }
@@ -67,10 +69,13 @@ enum Exporter {
         }
         guard let data = PictureFile.data(image, format: format, scale: shot.scale) else { return .failure(.nothing) }
         let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
+        // Writing into the Desktop, Documents or Downloads is what brings up macOS's question about that folder.
+        defer { FolderAccess.noteAsked(folder) }
         do {
             try data.write(to: file, options: .atomic)
             return .success(file)
         } catch {
+            if let place = FolderAccess.guarded(folder), !FolderAccess.reachable(place.root) { return .failure(.notAllowed(place.name)) }
             return .failure(.write(error.localizedDescription))
         }
     }

@@ -190,6 +190,12 @@ final class Preferences {
         set { store.set(newValue.rawValue, for: "hideStyle") }
     }
 
+    /// Whether the page that greets a new user, and says what macOS will ask about, has been seen through.
+    var welcomed: Bool {
+        get { flag("welcomed", false) }
+        set { store.set(newValue, for: "welcomed") }
+    }
+
     /// Things the app notes for itself, such as when it last looked for a new version.
     func note(_ key: String) -> Any? { store.object(key) }
     func setNote(_ value: Any?, for key: String) { store.set(value, for: key) }

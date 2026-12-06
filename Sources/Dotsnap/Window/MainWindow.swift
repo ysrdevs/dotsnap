@@ -193,7 +193,7 @@ final class Sidebar: FlippedView {
 @MainActor
 final class RootView: FlippedView {
     enum Pane: Equatable {
-        case capture, settings, permission
+        case capture, settings, permission, welcome
     }
 
     let sidebar = Sidebar()
@@ -201,6 +201,7 @@ final class RootView: FlippedView {
     let empty = EmptyPane()
     let settings = SettingsPane()
     let permission = PermissionPane()
+    let welcome = WelcomePane()
     private let edge = CALayer.plain()
     private(set) var pane: Pane = .capture
 
@@ -208,7 +209,7 @@ final class RootView: FlippedView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = Look.card.cg()
-        for view in [sidebar, editor, empty, settings, permission] as [NSView] { addSubview(view) }
+        for view in [sidebar, editor, empty, settings, permission, welcome] as [NSView] { addSubview(view) }
         edge.backgroundColor = RGB.white.cg(0.06)
         layer?.addSublayer(edge)
         sidebar.onSettings = { [weak self] in
@@ -218,6 +219,10 @@ final class RootView: FlippedView {
         sidebar.onChoose = { [weak self] in self?.show(.capture) }
         settings.onDone = { [weak self] in self?.show(.capture) }
         permission.onDone = { [weak self] in self?.show(.capture) }
+        welcome.onDone = { [weak self] in
+            Preferences.shared.welcomed = true
+            self?.show(.capture)
+        }
         NotificationCenter.default.addObserver(forName: Library.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -240,19 +245,21 @@ final class RootView: FlippedView {
         sidebar.settings.isOn = pane == .settings
         settings.isHidden = pane != .settings
         permission.isHidden = pane != .permission
+        welcome.isHidden = pane != .welcome
         editor.isHidden = pane != .capture || chosen == nil
         empty.isHidden = pane != .capture || chosen != nil
         if !editor.isHidden { editor.show(chosen) }
         if !settings.isHidden { settings.refresh() }
         if !empty.isHidden { empty.refresh() }
         if !permission.isHidden { permission.refresh() }
+        if !welcome.isHidden { welcome.refresh() }
     }
 
     override func layout() {
         super.layout()
         sidebar.frame = CGRect(x: 0, y: 0, width: Sidebar.width, height: bounds.height)
         let rest = CGRect(x: Sidebar.width, y: 0, width: bounds.width - Sidebar.width, height: bounds.height)
-        for view in [editor, empty, settings, permission] as [NSView] { view.frame = rest }
+        for view in [editor, empty, settings, permission, welcome] as [NSView] { view.frame = rest }
         withoutAnimation {
             edge.frame = CGRect(x: Sidebar.width - 1, y: 0, width: 1, height: bounds.height)
             edge.zPosition = 10
