@@ -45,10 +45,7 @@ enum AppMenu {
             Updates.check(byHand: true)
         })
         menu.addItem(.separator())
-        menu.addItem(ActionItem("About \(App.name)") {
-            NSApp.activate(ignoringOtherApps: true)
-            NSApp.orderFrontStandardAboutPanel(nil)
-        })
+        menu.addItem(ActionItem("About \(App.name)") { AboutWindowController.shared.show() })
         menu.addItem(ActionItem("Quit \(App.name)", key: "q") { NSApp.terminate(nil) })
     }
 

@@ -97,6 +97,7 @@ enum CoreSelfTest {
         await card()
         windowAndSettings()
         welcome()
+        await about()
         await permission()
         timing()
         nothingAsked()
@@ -1359,6 +1360,81 @@ enum CoreSelfTest {
         let frame = (CFAbsoluteTimeGetCurrent() - begin) / 20 * 1000
         print(String(format: "     the picture in the window is redrawn in %.2f ms", frame))
         check(frame < 12, "while drawing, the picture in the window is redrawn fast enough for every frame of a 60 Hz screen")
+    }
+
+    // MARK: About
+
+    private static func about() async {
+        let about = AboutWindowController.shared
+        let item = NSApp.mainMenu?.items.first?.submenu?.items.first as? ActionItem
+        check(item?.title == "About Dotsnap", "the Dotsnap menu begins with About Dotsnap")
+        item?.fire()
+        guard let window = about.window, let view = about.view else {
+            check(false, "About Dotsnap opens the About window")
+            return
+        }
+        view.layoutSubtreeIfNeeded()
+        check(about.isOpen && window.title == "About Dotsnap", "and it opens a window of the app's own")
+        check(window.frame.origin.x < -10_000, "which in a scratch home is off every screen")
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        check(view.title.stringValue == "Dotsnap" && view.caption.stringValue == "Version \(version) (\(build))", "it says the name, the version and the build (\(view.caption.stringValue))")
+        check(view.summary.stringValue.hasPrefix("Screenshots you can mark up and pin."), "what the app is for")
+        let said = Dictionary(zip(view.names.map(\.stringValue), view.values.map(\.stringValue)), uniquingKeysWith: { first, _ in first })
+        check(view.names.map(\.stringValue) == ["Developer", "Licence", "Requires", "Website", "Source"], "then five lines: developer, licence, what it requires, website and source")
+        check(said["Developer"] == "ysrdevs", "the developer is named as the licence names them")
+        check(said["Licence"] == "MIT, free and open source", "the licence is MIT")
+        check(said["Requires"] == "macOS 14 or later, Apple silicon", "it requires what the Info.plist says (\(said["Requires"] ?? "nothing"))")
+        check(said["Website"] == "dotsnap.app" && said["Source"] == "github.com/ysrdevs/dotsnap", "the website and the source are given as addresses")
+        check(view.privacy.stringValue.contains("Pictures stay on this Mac") && view.privacy.stringValue.contains("no analytics"), "it says pictures stay on this Mac")
+        check(view.copyright.stringValue == "© 2026 ysrdevs", "and whose it is")
+        check((info["NSHumanReadableCopyright"] as? String)?.hasPrefix("© 2026 ysrdevs") == true, "the Finder's Get Info names the developer too")
+        let lines = [view.title, view.caption, view.copyright] + view.names + view.values
+        check(lines.allSatisfy { $0.intrinsicContentSize.width <= $0.frame.width + 0.5 }, "no line is cut short")
+        let buttons = view.links + [view.done!]
+        check(abs(view.fittingHeight - window.frame.height) < 0.5 && buttons.allSatisfy { view.bounds.insetBy(dx: 15, dy: 13).contains($0.frame) }, "the window is as tall as what it says, with its buttons inside it")
+        check(view.links.last.map { $0.frame.maxX + 8 <= view.done.frame.minX } ?? false, "and the three links leave OK its room")
+
+        var opened: [URL] = []
+        let real = About.open
+        About.open = { opened.append($0) }
+        view.links.forEach { $0.press() }
+        About.open = real
+        check(opened.map(\.absoluteString) == ["https://dotsnap.app", "https://github.com/ysrdevs/dotsnap", "https://github.com/ysrdevs/dotsnap/blob/main/LICENSE"], "Website, Source Code and Licence each open their page (\(opened.map(\.absoluteString).joined(separator: " ")))")
+
+        about.show()
+        check(about.window === window && NSApp.windows.filter { $0 is AboutWindow && $0.isVisible }.count == 1, "asked for again, it is the same window")
+        check(window.screenNumber.map { AppDelegate.own(NSApp.windows, leavingIn: []).contains($0) } ?? true, "a capture leaves the About window out of the picture")
+        let before = Preferences.shared.accent
+        AppMenu.choose(.amber)
+        check(view.done.accent == Accent.amber.rgb, "another colour lights its button at once")
+        AppMenu.choose(before)
+
+        check(!window.press(key: 0) && about.isOpen, "a letter does nothing to it")
+        view.done.press()
+        check(!window.isVisible, "OK puts it away")
+        let gone = await until { about.window == nil }
+        check(gone, "and nothing of it is kept")
+        for (key, name) in [(UInt16(53), "Escape"), (36, "Return")] {
+            about.show()
+            let shown = about.isOpen
+            about.window?.press(key: key)
+            let closed = await until { about.window == nil }
+            check(shown && closed, "\(name) puts it away too")
+        }
+        about.show()
+        about.window?.press(key: 13, modifiers: .command)
+        let closed = await until { about.window == nil }
+        check(closed, "and so does ⌘W")
+
+        let menu = AppMenu.build()
+        let barItem = menu.items.first { $0.title == "About Dotsnap" } as? ActionItem
+        barItem?.fire()
+        check(about.isOpen, "the menu bar item's About Dotsnap opens it as well")
+        about.close()
+        let last = await until { about.window == nil }
+        check(last, "and it is put away again")
     }
 
     private static func nothingAsked() {

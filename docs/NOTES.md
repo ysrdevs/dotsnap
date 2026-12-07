@@ -15,7 +15,8 @@ Sources/Dotsnap/
   Menu/     the menu bar item, its menu, open at login
   Model/    captures and marks, the history, settings, shortcuts, the clipboard and files
   Pin/      pinned pictures, and the small picture in the corner after a capture
-  Window/   the window: the list of captures, the open capture with its tools, settings, the welcome page
+  Window/   the window: the list of captures, the open capture with its tools, settings, the welcome page,
+            and the About window
   Update/   the daily look for a new version, the window that offers it, installing it
 Resources/  Info.plist and the icon
 Scripts/    build.sh, package.sh, identity.sh, the icon and the disk image's window
@@ -151,6 +152,19 @@ without bringing its question up, so the answer is known only after it was asked
 (`FolderAccess.ask`, which only opens the folder) or by the first save into it. From then on
 `FolderAccess.state` opens the folder to see. A save that macOS refuses says so, and where the switch is.
 
+## About
+
+About Dotsnap, in the Dotsnap menu and in the menu bar item's menu, opens a card of the app's own in place of
+macOS's standard panel: the icon, the name, the version and build, a sentence on what the app is for, and five
+lines that say who makes it, its licence, what it requires, and where its website and its source are. Under
+them it says that pictures stay on the Mac, and whose the copyright is. Website, Source Code and Licence open
+their pages in the browser; OK, Return, Escape and `⌘W` put the window away.
+
+Every word comes from `About` in `Window/About.swift`, and what can be read from `Info.plist` is read from
+there: the version, the build and the oldest macOS. The same copyright line is `NSHumanReadableCopyright`, so
+the Finder's Get Info says it too. The links go through `About.open`, which a check replaces with its own, so
+that no check opens a browser.
+
 ## Room for recording
 
 Dotsnap takes pictures only. Recording the screen is planned, and the parts are split with that in mind:
@@ -213,7 +227,7 @@ never asks macOS anything. Checks and pictures refuse to run without it.
 | `DOTSNAP_HOME=<folder>` | A made-up screen, settings and captures in that folder, windows off screen, nothing asked of macOS |
 | `--real-screen` | With `DOTSNAP_HOME`: the real screen all the same, for the `screen` check |
 | `--real-folder` | With the `screen` check: macOS is asked about the Desktop folder too |
-| `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `welcome`, `area`, `window`, `desk` |
+| `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `welcome`, `about`, `area`, `window`, `desk` |
 | `DOTSNAP_STEP=<number>` | How far along the scene is: how many marks are drawn, or how far an area's drag has got from 0 to 1 |
 | `DOTSNAP_SIZE=1180x760` | The window's size in such a picture |
 | `DOTSNAP_ZOOM=<per cent>`, `DOTSNAP_AT=<x>,<y>` | In a scene with a capture open: the picture that large, with that pixel of it in the middle |

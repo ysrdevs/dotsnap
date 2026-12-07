@@ -4,8 +4,8 @@ import AppKit
 /// every picture comes from `MadeUpScreen`.
 @MainActor
 enum Demo {
-    /// DOTSNAP_DEMO names the scene: editor, hide, text, crop, empty, settings, permission, welcome, area,
-    /// window, desk.
+    /// DOTSNAP_DEMO names the scene: editor, hide, text, crop, empty, settings, permission, welcome, about,
+    /// area, window, desk.
     static let scene = App.environment["DOTSNAP_DEMO"] ?? "editor"
     /// DOTSNAP_STEP is how far along a scene is: how many marks are on the picture, or how far a drag has got
     /// from 0 to 1. The film is made of pictures that differ only in this.
@@ -91,6 +91,11 @@ enum Demo {
             // A Mac that has not been asked anything yet, unless DOTSNAP_PERMISSION says it has allowed it.
             if App.environment["DOTSNAP_PERMISSION"] == nil { Permission.override = .denied }
             main.show(.welcome)
+        case "about":
+            let about = AboutWindowController.shared
+            about.show()
+            if let view = about.view { return view }
+            main.show(.capture)
         case "area", "window":
             return overlay()
         case "desk":

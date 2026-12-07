@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let app = NSMenu(title: App.name)
-        app.addItem(withTitle: "About \(App.name)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(ActionItem("About \(App.name)") { AboutWindowController.shared.show() })
         app.addItem(ActionItem("Check for Updates…") { Updates.check(byHand: true) })
         app.addItem(.separator())
         app.addItem(ActionItem("Settings…", key: ",") { MainWindow.shared.show(.settings) })

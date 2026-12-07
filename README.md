@@ -91,6 +91,7 @@ Dotsnap uses the network for one thing: once a day it asks GitHub which version 
 - Dotsnap's own window is left out of a capture. Pinned pictures are left in, since they are there to be seen.
 - One capture is one screen: an area cannot span two.
 - It takes pictures only. Recording the screen as video is planned for a later version.
+- About Dotsnap, in the Dotsnap menu, says which version you have, who makes it and where its website and source are.
 
 ## Build
 
