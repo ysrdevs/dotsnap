@@ -47,7 +47,7 @@ Nine tools, eight colours, three weights:
 - **Hide**: pixelate or blur what nobody should read. Nothing of what was under it is left in the copied or saved picture.
 - **Steps**: click to number things 1, 2, 3.
 - **Crop** to the part you want. The rest is kept, and can be brought back.
-- **Select** a mark to move it, change it or delete it.
+- **Select** a mark to move it, change it or delete it. A capture opens with Select chosen, so a click draws nothing until you pick a tool.
 
 Marks stay marks: a capture in the history can be opened again and changed. Undo and redo work as everywhere.
 

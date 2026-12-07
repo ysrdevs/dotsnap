@@ -579,7 +579,7 @@ enum CoreSelfTest {
         let editor = Editor(shot: shot, picture: picture, veil: Veil(picture))
         var changes = 0
         editor.changed = { changes += 1 }
-        check(editor.tool == .arrow && !editor.canUndo && !editor.canRedo, "a capture opens on the arrow, with nothing to undo")
+        check(editor.tool == .select && !editor.canUndo && !editor.canRedo, "a capture opens on Select, with nothing to undo")
         var arrow = editor.newMark(.arrow, at: CGPoint(x: 10, y: 10))
         arrow.b = CGPoint(x: 200, y: 100)
         editor.add(arrow)
@@ -806,7 +806,7 @@ enum CoreSelfTest {
         let other = library.add(plain(300, 200, RGB(0x30D158)), mode: .window, source: "Charts", scale: 2)
         main.root.layoutSubtreeIfNeeded()
         check(sidebar.rows.count == library.shots.count && sidebar.rows.first?.id == other.id && sidebar.rows.first?.selected == true, "a new capture is first in the list and chosen")
-        check(pane.editor?.shot.id == other.id && pane.editor?.tool == .arrow, "and open, on the arrow again")
+        check(pane.editor?.shot.id == other.id && pane.editor?.tool == .select, "and open, on Select again")
         sidebar.rows.last?.onClick?()
         check(library.selected == shot.id && pane.editor?.shot.id == shot.id && pane.editor?.shot.crop != nil, "a click on a row opens that capture as it was left")
         check(sidebar.menu(for: shot.id).items.map(\.title) == ["Copy", "Save", "Pin", "", "Delete"], "a row's menu copies, saves, pins and deletes")

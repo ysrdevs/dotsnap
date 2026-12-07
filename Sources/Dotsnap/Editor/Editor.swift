@@ -86,7 +86,8 @@ final class Editor {
     let picture: CGImage
     let veil: Veil
 
-    var tool: Tool = .arrow {
+    /// A capture opens on Select: a click on it moves or chooses, and draws nothing by accident.
+    var tool: Tool = .select {
         didSet {
             guard tool != oldValue else { return }
             if tool != .select, let chosen = chosenMark, chosen.kind != tool.kind { selected = nil }

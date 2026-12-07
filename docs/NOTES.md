@@ -96,6 +96,7 @@ shows on dark pictures too.
 `Editor` is the model of the open capture: the tool, the colour, the weight, the chosen mark, a crop being
 dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the picture fitted into the pane,
 marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.
+A capture opens with Select as its tool, not a drawing one: a click on a picture just opened draws nothing.
 
 ### A closer look
 
