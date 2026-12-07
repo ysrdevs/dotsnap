@@ -31,7 +31,7 @@ It keeps itself up to date: once a day it asks GitHub which version is the newes
 | Window | `⌥⇧⌘2` | The window you click, by itself, with a soft shadow or without |
 | Whole screen | `⇧⌘1` | The screen the pointer is on |
 
-While choosing, Space switches between an area and a window, and Esc cancels. The shortcuts can be changed or switched off in Settings, and every capture is also in the menu bar item's menu.
+While choosing, Space switches between an area and a window, and Esc cancels. The shortcuts can be changed or switched off in Settings, and every capture is also in the menu bar item's menu. Settings can take the item out of the menu bar: the shortcuts work without it, and opening Dotsnap again shows its window.
 
 ![Choosing an area: the screen dimmed, the area lit, its size beside it](docs/area.png)
 
@@ -50,6 +50,14 @@ Nine tools, eight colours, three weights:
 - **Select** a mark to move it, change it or delete it.
 
 Marks stay marks: a capture in the history can be opened again and changed. Undo and redo work as everywhere.
+
+### A closer look
+
+Scroll over the picture, or pinch on a trackpad, to see it larger: up to eight times its size on screen, about the point under the pointer. Scroll back for the whole picture, or click the size shown under it. `⌘+` and `⌘−` do the same in steps, and `⌘9` shows the whole picture.
+
+Larger than the window, the picture is moved by dragging it with the Select tool, by holding Space and dragging with any tool, or by scrolling with Option held. Every tool works at any size, and looked at closely enough a capture shows its pixels as they are.
+
+![A capture at twice its size, with an arrow, a box and a numbered step on it](docs/closer.png)
 
 ## Pin
 

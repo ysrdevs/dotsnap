@@ -71,11 +71,17 @@ enum Render {
 
     /// Draws the picture and its marks. The context counts in the picture's pixels from its top left; `picture`
     /// may be a smaller copy of the capture, it is laid over the same rectangle.
-    static func draw(_ shot: Shot, picture: CGImage, veil: Veil, in context: CGContext) {
+    static func draw(_ shot: Shot, picture: CGImage, veil: Veil, quality: CGInterpolationQuality = .high, in context: CGContext) {
         context.saveGState()
-        context.interpolationQuality = .high
+        // `.none` is for a picture looked at closely: each of its pixels a plain square.
+        context.interpolationQuality = quality
         put(picture, in: shot.full, context)
         context.restoreGState()
+        marks(shot, veil: veil, in: context)
+    }
+
+    /// Draws the marks alone, over whatever is in the context already.
+    static func marks(_ shot: Shot, veil: Veil, in context: CGContext) {
         // Hidden parts lie lowest and marker pen over them, so neither ever covers something drawn.
         for mark in shot.marks where mark.kind == .hide { draw(mark, shot: shot, veil: veil, in: context) }
         for mark in shot.marks where mark.kind == .highlight { draw(mark, shot: shot, veil: veil, in: context) }

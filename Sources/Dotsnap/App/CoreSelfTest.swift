@@ -92,6 +92,7 @@ enum CoreSelfTest {
         files()
         editorModel()
         canvas()
+        await closer()
         pins()
         await card()
         windowAndSettings()
@@ -826,6 +827,243 @@ enum CoreSelfTest {
         main.root.layoutSubtreeIfNeeded()
     }
 
+    // MARK: Looking closer
+
+    /// Scrolling shows the picture larger and smaller, and what is larger than the view can be moved around.
+    private static func closer() async {
+        let library = Library.shared
+        let main = MainWindow.shared
+        let pane = main.root.editor
+        let canvas = pane.canvas
+        let shot = library.add(plain(800, 600, stripes: true), mode: .area, source: "Close", scale: 2)
+        main.edit(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+        guard let editor = pane.editor, editor.shot.id == shot.id else { check(false, "a capture is open to look closer at"); return }
+        editor.tool = .select
+        let bounds = canvas.bounds, margin = CanvasView.margin
+        check(canvas.fit == 0.5 && canvas.zoom == 0.5 && !canvas.isZoomed && canvas.percent == 100 && pane.zoomed.isHidden, "left alone a capture is shown whole, at the size it had on screen")
+        check(canvas.most == 4, "the closest look is eight times that size")
+
+        // A wheel, a notch at a time, about the pointer.
+        let centre = CGPoint(x: bounds.midX, y: bounds.midY)
+        canvas.scroll(by: 1, precise: false, at: centre)
+        check(abs(canvas.zoom - 0.575) < 0.0001 && canvas.isZoomed && canvas.percent == 115, "a notch of the wheel shows it larger")
+        main.root.layoutSubtreeIfNeeded()
+        check(!pane.zoomed.isHidden && pane.zoomed.title == "115%" && pane.zoomed.frame.maxX <= pane.bounds.width - 20 && pane.zoomed.frame.minY > canvas.frame.maxY, "and the size is shown under the picture")
+        check(canvas.sheetFrame.midX == bounds.midX.rounded() || abs(canvas.sheetFrame.midX - bounds.midX) <= 1, "what still fits stays in the middle")
+        canvas.scroll(by: -1, precise: false, at: centre)
+        main.root.layoutSubtreeIfNeeded()
+        check(!canvas.isZoomed && canvas.zoom == 0.5 && pane.zoomed.isHidden, "a notch the other way shows it whole again, and never smaller than that")
+        canvas.finishDrawing()
+        canvas.scroll(by: -3, precise: false, at: centre)
+        check(canvas.zoom == 0.5, "scrolling on that way changes nothing")
+        check(!canvas.isHurried, "and draws nothing")
+
+        // A trackpad says how far the fingers went.
+        canvas.scroll(by: 50, precise: true, at: centre)
+        check(abs(canvas.zoom - 0.5 * exp(0.5)) < 0.0001, "two fingers on a trackpad do the same, by how far they went")
+        check(canvas.isHurried, "while the size changes the picture is drawn in a hurry")
+        let settled = await until { !canvas.isHurried }
+        check(settled, "and a moment later once more at its best")
+        canvas.showAll()
+
+        // The point under the pointer stays under it.
+        let held = CGPoint(x: 620, y: 140)
+        canvas.setZoom(3, around: canvas.toView(CGPoint(x: 400, y: 300)))
+        let anchor = CGPoint(x: bounds.midX + 120, y: bounds.midY - 60)
+        let under = canvas.toPicture(anchor)
+        canvas.scroll(by: 1, precise: false, at: anchor)
+        check(canvas.zoom > 3 && near(canvas.toPicture(anchor), under, 0.5), "the place under the pointer stays under it while the picture grows")
+        canvas.scroll(by: 40, precise: false, at: anchor)
+        check(canvas.zoom == 4 && canvas.percent == 800, "and it grows to eight times and no further")
+        main.root.layoutSubtreeIfNeeded()
+        check(pane.zoomed.title == "800%" && pane.hint.stringValue.hasPrefix("Drag the picture"), "the line under the picture says how to get around")
+        _ = held
+
+        // Only what is in view is drawn.
+        let whole = canvas.sheetFrame
+        check(whole.size == CGSize(width: 3200, height: 2400), "at eight times the picture is far larger than the view")
+        let drawn = canvas.drawn
+        check(drawn.frame == whole.intersection(bounds) && drawn.pixels.width <= bounds.width * canvas.dotScale + 1 && drawn.pixels.height <= bounds.height * canvas.dotScale + 1, "and only the part in view is drawn")
+
+        // Moving around, as far as the edges.
+        canvas.setZoom(4, around: nil)
+        let before = canvas.sheetFrame
+        canvas.pan(by: CGSize(width: -100, height: -50))
+        check(canvas.sheetFrame.origin == CGPoint(x: before.minX - 100, y: before.minY - 50), "the picture moves by as much as it is pushed")
+        canvas.pan(by: CGSize(width: 100_000, height: 100_000))
+        check(canvas.sheetFrame.minX == margin && canvas.sheetFrame.minY == margin, "until its top left is in view, with a margin")
+        canvas.pan(by: CGSize(width: -100_000, height: -100_000))
+        check(canvas.sheetFrame.maxX == bounds.width - margin && canvas.sheetFrame.maxY == bounds.height - margin, "or its bottom right")
+        canvas.pan(by: CGSize(width: 10, height: 10))
+        check(canvas.sheetFrame.maxX == bounds.width - margin + 10, "and moving back starts at once")
+
+        // The pointer: empty ground under the arrow tool for choosing moves the picture.
+        let count = editor.shot.marks.count
+        let start = canvas.sheetFrame
+        canvas.press(at: CGPoint(x: 300, y: 200))
+        check(canvas.isBusy, "a press on the picture with nothing under it takes hold of it")
+        canvas.drag(to: CGPoint(x: 340, y: 230))
+        canvas.drag(to: CGPoint(x: 380, y: 260))
+        canvas.release()
+        check(canvas.sheetFrame.origin == CGPoint(x: start.minX + 80, y: start.minY + 60) && editor.shot.marks.count == count && !canvas.isBusy, "and a drag moves it, drawing nothing")
+
+        // Drawing lands where the pointer is, however close the look.
+        editor.tool = .arrow
+        let from = CGPoint(x: 250, y: 180), to = CGPoint(x: 420, y: 300)
+        let a = canvas.toPicture(from), b = canvas.toPicture(to)
+        canvas.press(at: from)
+        canvas.drag(to: to)
+        canvas.release()
+        let arrow = editor.shot.marks.last
+        check(editor.shot.marks.count == count + 1 && arrow.map { near($0.a, a, 0.01) && near($0.b, b, 0.01) } == true, "an arrow drawn close up lies where it was drawn")
+        check(arrow.map { near(canvas.toView($0.b), to, 0.01) } == true, "and is shown there")
+        main.root.layoutSubtreeIfNeeded()
+        check(pane.hint.stringValue.hasPrefix("Hold Space"), "with a drawing tool the line names the Space key")
+
+        // Space held is the hand, whatever the tool.
+        editor.selected = nil
+        let marks = editor.shot.marks.count
+        let place = canvas.sheetFrame
+        check(canvas.key(" ", code: 49), "Space is a key the picture knows")
+        canvas.press(at: CGPoint(x: 500, y: 300))
+        canvas.drag(to: CGPoint(x: 470, y: 280))
+        canvas.release()
+        check(canvas.sheetFrame.origin == CGPoint(x: place.minX - 30, y: place.minY - 20) && editor.shot.marks.count == marks, "with Space held a drag moves the picture and draws nothing")
+        canvas.keyReleased(code: 49)
+        canvas.press(at: CGPoint(x: 500, y: 300))
+        canvas.drag(to: CGPoint(x: 560, y: 340))
+        canvas.release()
+        check(editor.shot.marks.count == marks + 1, "let go, the tool draws again")
+        canvas.scroll(by: -1, precise: false, at: centre)
+        check(canvas.zoom < 4, "scrolling works with a mark chosen")
+
+        // Words typed close up are as large as they will be drawn.
+        editor.tool = .text
+        editor.selected = nil
+        canvas.setZoom(2, around: nil)
+        let spot = CGPoint(x: bounds.midX - 40, y: bounds.midY + 30)
+        let where_ = canvas.toPicture(spot)
+        canvas.press(at: spot)
+        check(canvas.isTyping, "the text tool types close up too")
+        canvas.type("Close")
+        canvas.scroll(by: 2, precise: false, at: spot)
+        check(canvas.isTyping && canvas.zoom > 2, "scrolling while typing keeps the words")
+        canvas.endTyping(keep: true)
+        let words = editor.shot.marks.last
+        check(words?.kind == .text && words?.text == "Close" && abs((words?.a.x ?? 0) - where_.x) < 2, "and they are kept where they were typed")
+
+        // Moved about, the picture is to the pixel what drawing it from nothing gives.
+        editor.tool = .select
+        editor.selected = nil
+        func bytes(_ image: CGImage?) -> [UInt8] {
+            guard let image, let data = image.dataProvider?.data else { return [] }
+            return [UInt8](UnsafeBufferPointer(start: CFDataGetBytePtr(data), count: CFDataGetLength(data)))
+        }
+        for size in [1.3, 0.8, 4.0] {
+            canvas.setZoom(size, around: nil)
+            canvas.finishDrawing()
+            for (dx, dy) in [(-37.0, 12.0), (5.0, -64.0), (120.0, 90.0), (-3.0, -3.0), (0.0, 41.0), (-200.0, 0.0), (9000.0, 9000.0), (-60.0, -45.0)] {
+                canvas.pan(by: CGSize(width: dx, height: dy))
+            }
+            let moved = bytes(canvas.drawnImage)
+            canvas.forgetGround()
+            canvas.redraw()
+            let fresh = bytes(canvas.drawnImage)
+            let apart = moved.count == fresh.count ? zip(moved, fresh).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) } : 255
+            check(!moved.isEmpty && apart == 0, "moved about at \(Int(size * 200))%, the picture is to the pixel what drawing it afresh gives")
+        }
+
+        // Keys and the menu.
+        editor.tool = .select
+        canvas.showAll()
+        check(canvas.key("=", code: 24, modifiers: .command) && abs(canvas.zoom - 0.75) < 0.0001, "Command and plus shows it half as large again")
+        check(canvas.key("+", code: 24, modifiers: [.command, .shift]) && abs(canvas.zoom - 1.125) < 0.0001, "with or without Shift")
+        check(canvas.key("-", code: 27, modifiers: .command) && abs(canvas.zoom - 0.75) < 0.0001, "Command and minus takes the step back")
+        check(canvas.key("9", code: 25, modifiers: .command) && !canvas.isZoomed, "Command and 9 shows the whole picture")
+        var items = AppDelegate.captureItems()
+        func item(_ title: String) -> ActionItem? { items.first { $0.title == title } as? ActionItem }
+        check(item("Zoom In")?.isEnabled == true && item("Zoom Out")?.isEnabled == false && item("Zoom to Fit")?.isEnabled == false, "the Capture menu offers a closer look, and no way back while there is none to take")
+        item("Zoom In")?.fire()
+        items = AppDelegate.captureItems()
+        check(canvas.isZoomed && item("Zoom Out")?.isEnabled == true && item("Zoom to Fit")?.isEnabled == true, "after a step closer it offers the way back")
+        item("Actual Size")?.fire()
+        check(canvas.zoom == 0.5 && !canvas.isZoomed, "a small capture is at its actual size when shown whole")
+        canvas.setZoom(4, around: nil)
+        items = AppDelegate.captureItems()
+        check(item("Zoom In")?.isEnabled == false, "at the closest there is no closer")
+        main.root.layoutSubtreeIfNeeded()
+        pane.zoomed.action?()
+        main.root.layoutSubtreeIfNeeded()
+        check(!canvas.isZoomed && pane.zoomed.isHidden && pane.hint.stringValue == Tool.select.hint, "a click on the size shows the whole picture again")
+
+        // A capture larger than the window is shown smaller than life, and life size is a step closer.
+        canvas.setZoom(3, around: nil)
+        let large = library.add(plain(5120, 2880, stripes: true), mode: .screen, source: "Close", scale: 2)
+        main.edit(large.id)
+        main.root.layoutSubtreeIfNeeded()
+        check(pane.editor?.shot.id == large.id && !canvas.isZoomed && canvas.fit < 0.5 && canvas.percent < 100, "another capture opens whole, however close the last one was looked at")
+        canvas.showLifeSize()
+        check(canvas.zoom == 0.5 && canvas.isZoomed && canvas.percent == 100, "Actual Size shows a large capture as large as it was on screen")
+        // Smaller than life a whole screen would have to be shrunk afresh for each size, which takes several
+        // frames: while the size changes it is drawn from the smaller copies made beforehand.
+        let ready = await until { canvas.halvesReady >= 4 }
+        check(ready, "smaller copies of a large capture are made in the background")
+        canvas.showAll()
+        canvas.finishDrawing()
+        let least = canvas.zoom
+        var worst = 0.0
+        let shrunk = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<20 {
+            let one = CFAbsoluteTimeGetCurrent()
+            canvas.scroll(by: 2, precise: true, at: centre)
+            worst = max(worst, (CFAbsoluteTimeGetCurrent() - one) * 1000)
+        }
+        let small = (CFAbsoluteTimeGetCurrent() - shrunk) / 20 * 1000
+        print(String(format: "     a whole screen smaller than life changes size in %.2f ms a step, %.2f at worst", small, worst))
+        check(canvas.zoom > least && canvas.zoom < 0.5 && small < 8, "smaller than life a whole screen changes size fast enough for every frame of a 120 Hz screen")
+        // Between life size and three times, where the pixels are joined up smoothly.
+        canvas.setZoom(0.5, around: nil)
+        let grown = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<20 { canvas.scroll(by: 4, precise: true, at: centre) }
+        let soft = (CFAbsoluteTimeGetCurrent() - grown) / 20 * 1000
+        print(String(format: "     and larger than life in %.2f ms a step", soft))
+        check(canvas.zoom > 0.5 && canvas.zoom < 1.5 && soft < 8, "and larger than life as well")
+        canvas.finishDrawing()
+        check(!canvas.isHurried, "moving the picture changes no size: it is drawn at its best")
+        let moved = CFAbsoluteTimeGetCurrent()
+        for step in 0..<20 { canvas.pan(by: CGSize(width: step % 2 == 0 ? 9 : -9, height: 2)) }
+        let slid = (CFAbsoluteTimeGetCurrent() - moved) / 20 * 1000
+        print(String(format: "     and is moved there in %.2f ms a step", slid))
+        check(slid < 8, "and moves as fast")
+        check(!canvas.isHurried, "and stays at its best")
+        canvas.scroll(by: 4, precise: true, at: centre)
+        let best = CFAbsoluteTimeGetCurrent()
+        canvas.finishDrawing()
+        print(String(format: "     at rest it is drawn once more at its best in %.2f ms", (CFAbsoluteTimeGetCurrent() - best) * 1000))
+        let drawing = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<20 { canvas.redraw() }
+        let stroke = (CFAbsoluteTimeGetCurrent() - drawing) / 20 * 1000
+        print(String(format: "     and a mark drawn on it close up redraws it in %.2f ms", stroke))
+        check(stroke < 8, "drawing on a picture looked at closely is as fast as on a whole one")
+        canvas.setZoom(4, around: nil)
+        canvas.redraw()
+        let begin = CFAbsoluteTimeGetCurrent()
+        for step in 0..<20 { canvas.pan(by: CGSize(width: step % 2 == 0 ? 7 : -7, height: 3)) }
+        let each = (CFAbsoluteTimeGetCurrent() - begin) / 20 * 1000
+        print(String(format: "     a whole screen at eight times is moved in %.2f ms a step", each))
+        check(each < 8, "a whole screen looked at as closely as can be moves fast enough for every frame of a 120 Hz screen")
+        let wheel = CFAbsoluteTimeGetCurrent()
+        for step in 0..<20 { canvas.scroll(by: step < 10 ? -6 : 6, precise: true, at: centre) }
+        let turn = (CFAbsoluteTimeGetCurrent() - wheel) / 20 * 1000
+        print(String(format: "     and changes size in %.2f ms a step", turn))
+        check(turn < 8, "and changes size as fast")
+        canvas.showAll()
+        library.remove(large.id)
+        library.remove(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+    }
+
     // MARK: Pins and the corner
 
     private static func pins() {
@@ -945,6 +1183,11 @@ enum CoreSelfTest {
         settings.updates.press()
         check(!Preferences.shared.checksForUpdates, "looking for updates can be switched off")
         settings.updates.press()
+        check(settings.menuBar.isOn && Preferences.shared.showsMenuBarIcon, "a new home has the app in the menu bar")
+        settings.menuBar.press()
+        check(!Preferences.shared.showsMenuBarIcon && StatusItemController.shared.item == nil, "the menu bar item can be switched off")
+        settings.menuBar.press()
+        check(Preferences.shared.showsMenuBarIcon && (StatusItemController.shared.item != nil) == !StatusItemController.disabled, "and on again")
         check(settings.format.title == "PNG" && settings.folder.title == "Saved" && settings.keep.title == "50 captures", "the kind of file, the folder and the number kept are shown")
         check(settings.fields.count == 3 && settings.fields[.window]?.words == "⌥⇧⌘2", "each way to capture has its shortcut field")
         Hotkeys.pretendTaken = [CaptureMode.window.defaultShortcut]

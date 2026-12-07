@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Exporter.emptyDragFolder()
         Library.shared.load()
         Hotkeys.apply()
-        StatusItemController.shared.install()
+        StatusItemController.shared.apply()
         Updates.start()
         // The first time, the window says what macOS will ask about and why. Nothing is asked until a button is pressed.
         if !atLogin { MainWindow.shared.show(Self.firstPane) }
@@ -74,6 +74,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var items: [NSMenuItem] = [
             ActionItem("Save", enabled: open, key: "s") { pane.savePicture(nil) },
             ActionItem("Pin", enabled: open, key: "p") { pane.pinPicture() },
+            .separator(),
+            ActionItem("Zoom In", enabled: open && pane.canvas.zoom < pane.canvas.most, key: "+") { pane.canvas.zoomIn() },
+            ActionItem("Zoom Out", enabled: open && pane.canvas.isZoomed, key: "-") { pane.canvas.zoomOut() },
+            ActionItem("Actual Size", enabled: open) { pane.canvas.showLifeSize() },
+            ActionItem("Zoom to Fit", enabled: open && pane.canvas.isZoomed, key: "9") { pane.canvas.showAll() },
             .separator(),
         ]
         for tool in Tool.allCases {

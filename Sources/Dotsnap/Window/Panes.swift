@@ -373,6 +373,7 @@ final class SettingsPane: FlippedView {
     let card = DotSwitch(help: "Show in the corner")
     let shadows = DotSwitch(help: "Shadow around a window")
     let login = DotSwitch(help: "Open at login")
+    let menuBar = DotSwitch(help: "Show in the menu bar")
     let updates = DotSwitch(help: "Look for updates daily")
     let format = MenuButton("PNG")
     let folder = MenuButton("Desktop")
@@ -520,9 +521,14 @@ final class SettingsPane: FlippedView {
         }
         let loginLine = SettingRow("Open at login", control: login)
         loginRow = loginLine
+        menuBar.onChange = { on in
+            Preferences.shared.showsMenuBarIcon = on
+            StatusItemController.shared.apply()
+        }
+        let menuBarLine = SettingRow("Show in the menu bar", detail: "Without it, open Dotsnap again for its window", control: menuBar)
         let colourLine = SettingRow("Colour", control: strip)
         colourRow = colourLine
-        add("Dotsnap", [loginLine, colourLine, SettingRow("Look for updates daily", control: updates), SettingRow("Updates", control: check)])
+        add("Dotsnap", [loginLine, menuBarLine, colourLine, SettingRow("Look for updates daily", control: updates), SettingRow("Updates", control: check)])
 
         NotificationCenter.default.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
@@ -551,6 +557,7 @@ final class SettingsPane: FlippedView {
         card.isOn = preferences.showsCard
         shadows.isOn = preferences.windowShadow
         updates.isOn = preferences.checksForUpdates
+        menuBar.isOn = preferences.showsMenuBarIcon
         format.title = preferences.format.title
         folder.title = Exporter.folderWords(preferences.saveFolder)
         keep.title = "\(preferences.historyLimit) captures"

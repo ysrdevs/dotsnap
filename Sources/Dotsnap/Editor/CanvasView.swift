@@ -10,6 +10,13 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         didSet {
             endTyping(keep: true)
             ground = nil
+            // Another capture is shown whole again.
+            if editor?.shot.id != oldValue?.shot.id {
+                chosenZoom = nil
+                middle = nil
+                hurried = false
+                prepareHalves()
+            }
             editor?.changed = { [weak self] in self?.editorChanged() }
             needsLayout = true
             redraw()
@@ -19,13 +26,16 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     var onChange: () -> Void = {}
     /// Called to copy the picture, by Command-C on the canvas.
     var onCopy: () -> Void = {}
+    /// Called when the picture is shown larger or smaller.
+    var onZoom: () -> Void = {}
 
     private let field = CALayer.plain()
     private let sheet = CALayer.plain()
     private var fieldKey = ""
-    /// A copy of the untouched picture at the size it is shown at, so drawing it each time is a plain copy.
-    private var ground: CGImage?
-    private var groundKey = ""
+    /// The untouched picture as it lies in the part of the view it is shown in, at the size on show. Made
+    /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
+    /// keeps what was in view and draws only what comes into it.
+    private var ground: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
 
     private enum Drag {
         case draw(String)
@@ -34,8 +44,26 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         case cropNew(from: CGPoint)
         case cropMove(from: CGPoint, original: CGRect)
         case cropEdge(left: Bool, right: Bool, top: Bool, bottom: Bool, original: CGRect)
+        /// Moving around a picture that is shown larger than fits, from the last place of the pointer.
+        case pan(last: CGPoint)
     }
     private var drag: Drag?
+    /// How large the picture is shown when scrolling has chosen a size, in points of the view to a pixel of
+    /// the picture. Nil shows all of it.
+    private var chosenZoom: CGFloat?
+    /// The point of the picture at the middle of the view, while it is shown larger than fits.
+    private var middle: CGPoint?
+    /// Space is held: a drag moves around the picture whatever the tool.
+    private var hand = false { didSet { if hand != oldValue { window?.invalidateCursorRects(for: self) } } }
+    private var reported = ""
+    /// The untouched picture at a half, a quarter, an eighth of its size and so on, made once in the
+    /// background: what a size in between is drawn from while it is changing.
+    private var halves: [CGImage] = []
+    private var halvesFor = ""
+    /// While the size or the place changes the picture is drawn fast, and a moment after the last change once
+    /// more at its best.
+    private var hurried = false
+    private var finish: DispatchWorkItem?
     private var typing: (field: NSTextField, mark: Mark, isNew: Bool)?
 
     static let margin: CGFloat = 28
@@ -72,18 +100,42 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         return editor.tool == .crop ? editor.shot.full : editor.shot.frame
     }
 
-    /// How many points of the view a pixel of the picture takes. Never more than it took on the screen it
-    /// came from: a capture is not shown larger than life.
-    var zoom: CGFloat {
+    /// How many points of the view a pixel of the picture takes when all of the shown part is in view. Never
+    /// more than it took on the screen it came from: left alone, a capture is not shown larger than life.
+    var fit: CGFloat {
         guard let editor, shown.width > 0, shown.height > 0 else { return 1 }
         let room = CGSize(width: max(bounds.width - Self.margin * 2, 10), height: max(bounds.height - Self.margin * 2, 10))
         return min(room.width / shown.width, room.height / shown.height, 1 / editor.scale)
     }
 
-    /// Where the shown part lies in the view.
+    /// The largest a pixel is shown: eight times what it took on the screen it came from.
+    var most: CGFloat { max(Self.largest / (editor?.scale ?? 1), fit) }
+    static let largest: CGFloat = 8
+
+    /// How many points of the view a pixel of the picture takes now: the fit, or what scrolling chose.
+    var zoom: CGFloat {
+        let fit = fit
+        guard let chosenZoom, editor != nil else { return fit }
+        return min(max(chosenZoom, fit), most)
+    }
+
+    /// Whether the picture is shown larger than fits it whole.
+    var isZoomed: Bool { zoom > fit * 1.001 }
+
+    /// The size on show, in per cent of the size on the screen the capture came from.
+    var percent: Int { Int((zoom * (editor?.scale ?? 1) * 100).rounded()) }
+
+    /// Where the shown part lies in the view. What fits is in the middle. What does not can be moved, until
+    /// an edge of the picture is the margin away from the edge of the view.
     var sheetFrame: CGRect {
+        let zoom = zoom, shown = shown
         let size = CGSize(width: (shown.width * zoom).rounded(), height: (shown.height * zoom).rounded())
-        return CGRect(x: ((bounds.width - size.width) / 2).rounded(), y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+        let at = isZoomed ? (middle ?? CGPoint(x: shown.midX, y: shown.midY)) : CGPoint(x: shown.midX, y: shown.midY)
+        func place(_ extent: CGFloat, _ length: CGFloat, _ offset: CGFloat) -> CGFloat {
+            guard length > extent - Self.margin * 2 else { return ((extent - length) / 2).rounded() }
+            return min(max((extent / 2 - offset).rounded(), extent - Self.margin - length), Self.margin)
+        }
+        return CGRect(x: place(bounds.width, size.width, (at.x - shown.minX) * zoom), y: place(bounds.height, size.height, (at.y - shown.minY) * zoom), width: size.width, height: size.height)
     }
 
     func toPicture(_ point: CGPoint) -> CGPoint {
@@ -97,6 +149,196 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     }
 
     private var slack: CGFloat { Self.reach / zoom }
+
+    // MARK: Looking closer
+
+    /// Shows the picture at another size. The point of it under `anchor`, a point of the view, stays where it
+    /// is: the middle of the view when none is given.
+    func setZoom(_ wanted: CGFloat, around anchor: CGPoint? = nil) {
+        guard editor != nil, bounds.width > 0 else { return }
+        // A mark being drawn or moved is not pulled from under the pointer.
+        if case .pan? = drag {} else if drag != nil { return }
+        let anchor = anchor ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        let held = toPicture(anchor)
+        let fit = fit
+        let was = (zoom: zoom, frame: sheetFrame)
+        let next = min(max(wanted, fit), most)
+        if next <= fit * 1.001 {
+            chosenZoom = nil
+            middle = nil
+        } else {
+            chosenZoom = next
+            // Where the middle of the view has to look for the held point to stay under the anchor.
+            middle = CGPoint(x: held.x + (bounds.midX - anchor.x) / next, y: held.y + (bounds.midY - anchor.y) / next)
+            settle()
+        }
+        // Scrolling on at either end changes nothing, and draws nothing.
+        guard zoom != was.zoom || sheetFrame != was.frame else { return }
+        zoomChanged()
+    }
+
+    /// One step larger or smaller, about the middle of the view.
+    func zoomIn() { setZoom(zoom * 1.5) }
+    func zoomOut() { setZoom(zoom / 1.5) }
+    /// All of the picture again.
+    func showAll() { setZoom(fit) }
+    /// A pixel of the picture on a pixel of the screen it came from.
+    func showLifeSize(around anchor: CGPoint? = nil) { setZoom(1 / (editor?.scale ?? 1), around: anchor) }
+
+    /// Moves the picture by so many points of the view, as far as its edges allow.
+    func pan(by delta: CGSize) {
+        guard isZoomed else { return }
+        let zoom = zoom, shown = shown
+        let at = middle ?? CGPoint(x: shown.midX, y: shown.midY)
+        let was = sheetFrame
+        middle = CGPoint(x: at.x - delta.width / zoom, y: at.y - delta.height / zoom)
+        settle()
+        guard sheetFrame != was else { return }
+        placeField()
+        // Moving changes no size: the picture stays at its best, and what was in view is kept.
+        if hurried { finishDrawing() } else { redraw() }
+    }
+
+    /// For checks: where the drawn picture lies in the view, and how many pixels were drawn for it.
+    var drawn: (frame: CGRect, pixels: CGSize) {
+        let image = sheet.contents.map { $0 as! CGImage }
+        return (sheet.isHidden ? .zero : sheet.frame, CGSize(width: image?.width ?? 0, height: image?.height ?? 0))
+    }
+
+    /// For checks: the picture as it was last drawn, and a way to have it drawn from nothing.
+    var drawnImage: CGImage? { sheet.contents.map { $0 as! CGImage } }
+    func forgetGround() { ground = nil }
+
+    /// Keeps the middle where the edges let it be, so that moving back starts at once.
+    private func settle() {
+        let frame = sheetFrame, zoom = zoom, shown = shown
+        middle = CGPoint(x: (bounds.midX - frame.minX) / zoom + shown.minX, y: (bounds.midY - frame.minY) / zoom + shown.minY)
+    }
+
+    private func zoomChanged() {
+        if let typing {
+            let font = typingFont(typing.mark)
+            typing.field.font = font
+            typing.field.placeholderAttributedString = NSAttributedString(string: "Text", attributes: [.font: font, .foregroundColor: typing.mark.ink.rgb.ns(0.45)])
+        }
+        placeField()
+        hurry()
+        redraw()
+        report()
+    }
+
+    /// Draws fast from now on, until nothing has changed for a moment.
+    private func hurry() {
+        hurried = true
+        finish?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.finishDrawing() }
+        finish = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    /// Draws the picture at its best, if the last drawing was a fast one.
+    func finishDrawing() {
+        finish?.cancel()
+        finish = nil
+        guard hurried else { return }
+        hurried = false
+        redraw()
+    }
+
+    var isHurried: Bool { hurried }
+    /// For checks: how many smaller copies of the picture are ready.
+    var halvesReady: Int { halves.count }
+
+    private func prepareHalves() {
+        guard let editor else {
+            halves = []
+            halvesFor = ""
+            return
+        }
+        let id = editor.shot.id
+        guard halvesFor != id else { return }
+        halvesFor = id
+        halves = []
+        let picture = editor.picture
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var made: [CGImage] = []
+            var last = picture
+            while (last.width > 256 || last.height > 256), made.count < 6 {
+                let size = CGSize(width: max(last.width / 2, 1), height: max(last.height / 2, 1))
+                let source = last
+                guard let next = Dots.bitmap(size: size, scale: 1, { context in
+                    context.interpolationQuality = .high
+                    Render.put(source, in: CGRect(origin: .zero, size: size), context)
+                }) else { break }
+                made.append(next)
+                last = next
+            }
+            let ready = made
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.halvesFor == id else { return }
+                self.halves = ready
+            }
+        }
+    }
+
+    /// Tells whoever shows the size, when it is another than was last told.
+    private func report() {
+        let now = "\(isZoomed)|\(percent)"
+        guard now != reported else { return }
+        reported = now
+        onZoom()
+    }
+
+    /// What scrolling does: the way that takes a page back towards its top shows the picture larger, the
+    /// other way smaller, about the point under the pointer, as a pinned picture does. A wheel says how many
+    /// notches it turned, a trackpad how many points the fingers went.
+    func scroll(by amount: CGFloat, precise: Bool, at point: CGPoint) {
+        guard amount != 0 else { return }
+        let factor = precise ? exp(min(max(amount, -200), 200) * 0.01) : pow(1.15, min(max(amount, -6), 6))
+        setZoom(zoom * factor, around: point)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard editor != nil else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // Once the fingers have left the trackpad nothing more changes: a size is chosen, not thrown.
+        guard event.momentumPhase.isEmpty else { return }
+        if event.modifierFlags.contains(.option) {
+            let unit: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 12
+            pan(by: CGSize(width: event.scrollingDeltaX * unit, height: event.scrollingDeltaY * unit))
+            return
+        }
+        scroll(by: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas, at: convert(event.locationInWindow, from: nil))
+    }
+
+    /// Two fingers spread or pinched on a trackpad.
+    override func magnify(with event: NSEvent) {
+        guard editor != nil else { return }
+        setZoom(zoom * (1 + event.magnification), around: convert(event.locationInWindow, from: nil))
+    }
+
+    /// Two fingers tapped twice: closer to where they tapped, or back to the whole picture.
+    override func smartMagnify(with event: NSEvent) {
+        guard let editor else { return }
+        if isZoomed {
+            showAll()
+        } else {
+            let life = 1 / editor.scale
+            setZoom(fit < life * 0.999 ? life : life * 2, around: convert(event.locationInWindow, from: nil))
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if hand, isZoomed { addCursorRect(bounds, cursor: .openHand) }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        hand = false
+        return super.resignFirstResponder()
+    }
 
     // MARK: Drawing
 
@@ -113,7 +355,15 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             }
         }
         placeField()
+        // A window being dragged larger or smaller is a size changing too.
+        if inLiveResize, editor != nil { hurry() }
         redraw()
+        report()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        finishDrawing()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -137,15 +387,72 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         let frame = sheetFrame
         let zoom = zoom
         let shown = shown
-        // The untouched picture, shrunk once to the size on show.
-        let wanted = "\(editor.shot.id)|\(zoom)|\(scale)"
-        if wanted != groundKey || ground == nil {
-            groundKey = wanted
-            let full = editor.shot.full
-            let size = CGSize(width: full.width * zoom, height: full.height * zoom)
-            ground = zoom * scale >= 1 ? nil : Dots.bitmap(size: size, scale: scale) { context in
-                context.interpolationQuality = .high
-                Render.put(editor.picture, in: CGRect(origin: .zero, size: size), context)
+        // Shown larger than the view, only the part in view is drawn.
+        let seen = frame.intersection(bounds)
+        guard !seen.isNull, seen.width >= 1, seen.height >= 1 else {
+            withoutAnimation { sheet.isHidden = true }
+            return
+        }
+        // Each pixel of the picture as a square of whole pixels of the screen, where it is shown that large:
+        // looked at closely, a capture shows its pixels and not a blur of them.
+        let ratio = zoom * scale
+        let crisp = ratio >= 3 || (ratio >= 1.99 && abs(ratio - ratio.rounded()) < 0.01)
+        let full = editor.shot.full
+        // Lays the untouched picture into a bitmap of the part on show.
+        func lay(_ picture: CGImage, _ quality: CGInterpolationQuality, in context: CGContext) {
+            context.saveGState()
+            context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
+            context.scaleBy(x: zoom, y: zoom)
+            context.translateBy(x: -shown.minX, y: -shown.minY)
+            context.interpolationQuality = quality
+            Render.put(picture, in: full, context)
+            context.restoreGState()
+        }
+        // While the size is changing the picture is drawn in a hurry: from the smaller copy nearest above
+        // the size on show, and where the screen has pixels to spare at half as many each way. Nothing of
+        // that is kept.
+        var source = editor.picture
+        var drawScale = scale
+        if hurried {
+            let level = ratio < 1 ? Int((-log2(ratio)).rounded(.down)) : 0
+            if level >= 1, !halves.isEmpty { source = halves[min(level, halves.count) - 1] }
+            if !crisp, scale >= 2 { drawScale = scale / 2 }
+        } else {
+            // At rest: the picture at its best, made once for this size and place.
+            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
+            if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
+                let old = ground?.key == key ? ground : nil
+                let made = Dots.bitmap(size: seen.size, scale: scale) { context in
+                    let all = CGRect(origin: .zero, size: seen.size)
+                    guard let old else {
+                        lay(editor.picture, crisp ? .none : .high, in: context)
+                        return
+                    }
+                    // The same size, moved: what was in view is kept, and only the strips that came into
+                    // view are drawn, one by one, so that no more of the picture is worked out than they hold.
+                    let kept = old.seen.offsetBy(dx: frame.minX - old.frame.minX - seen.minX, dy: frame.minY - old.frame.minY - seen.minY).intersection(all)
+                    var strips = [all]
+                    if !kept.isNull, kept.width >= 1, kept.height >= 1 {
+                        context.saveGState()
+                        context.clip(to: kept)
+                        context.interpolationQuality = .none
+                        Render.put(old.image, in: old.seen.offsetBy(dx: frame.minX - old.frame.minX - seen.minX, dy: frame.minY - old.frame.minY - seen.minY), context)
+                        context.restoreGState()
+                        strips = [
+                            CGRect(x: all.minX, y: all.minY, width: all.width, height: kept.minY - all.minY),
+                            CGRect(x: all.minX, y: kept.maxY, width: all.width, height: all.maxY - kept.maxY),
+                            CGRect(x: all.minX, y: kept.minY, width: kept.minX - all.minX, height: kept.height),
+                            CGRect(x: kept.maxX, y: kept.minY, width: all.maxX - kept.maxX, height: kept.height),
+                        ]
+                    }
+                    for strip in strips where strip.width > 0 && strip.height > 0 {
+                        context.saveGState()
+                        context.clip(to: strip)
+                        lay(editor.picture, crisp ? .none : .high, in: context)
+                        context.restoreGState()
+                    }
+                }
+                ground = made.map { ($0, key, frame, seen) }
             }
         }
         var shot = editor.shot
@@ -154,11 +461,19 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         let cropping = editor.tool == .crop
         if cropping { shot.crop = nil }
         let accent = Look.accent
-        let image = Dots.bitmap(size: frame.size, scale: scale) { context in
+        let still = hurried ? nil : ground?.image
+        let image = Dots.bitmap(size: seen.size, scale: drawScale) { context in
             // The dots of the well show through a capture's clear parts, such as round window corners.
+            if let still {
+                context.interpolationQuality = .none
+                Render.put(still, in: CGRect(origin: .zero, size: seen.size), context)
+            } else {
+                lay(source, crisp ? .none : .low, in: context)
+            }
+            context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
             context.scaleBy(x: zoom, y: zoom)
             context.translateBy(x: -shown.minX, y: -shown.minY)
-            Render.draw(shot, picture: ground ?? editor.picture, veil: editor.veil, in: context)
+            Render.marks(shot, veil: editor.veil, in: context)
             let hair = 1 / zoom
             if cropping, let draft = editor.cropDraft {
                 context.saveGState()
@@ -217,8 +532,10 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         }
         withoutAnimation {
             sheet.isHidden = false
-            sheet.frame = frame
-            sheet.contentsScale = scale
+            sheet.frame = seen
+            // The line round the picture is its edge: with an edge out of view there is none to draw.
+            sheet.borderWidth = seen == frame ? 1 : 0
+            sheet.contentsScale = drawScale
             sheet.contents = image
         }
     }
@@ -251,6 +568,10 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if editor.tool == .text { return }
         }
         let point = toPicture(viewPoint)
+        if hand, isZoomed {
+            drag = .pan(last: viewPoint)
+            return
+        }
         if editor.tool == .crop {
             pressCrop(at: point, clicks: clicks)
             return
@@ -269,6 +590,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 drag = .move(under.id, from: point, original: under)
             } else {
                 editor.selected = nil
+                // With nothing under the pointer, a drag moves around a picture shown larger than fits.
+                if isZoomed { drag = .pan(last: viewPoint) }
             }
         case .text:
             if let under, under.kind == .text {
@@ -341,6 +664,9 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             rect.origin.y = min(max(rect.minY, full.minY), full.maxY - rect.height)
             editor.cropDraft = rect
             redraw()
+        case .pan(let last):
+            pan(by: CGSize(width: viewPoint.x - last.x, height: viewPoint.y - last.y))
+            self.drag = .pan(last: viewPoint)
         case .cropEdge(let left, let right, let top, let bottom, let original):
             var minX = original.minX, maxX = original.maxX, minY = original.minY, maxY = original.maxY
             let least = 8 * editor.scale
@@ -375,6 +701,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         case .cropMove, .cropEdge:
             if let draft = editor.cropDraft { editor.cropDraft = draft.integral.intersection(editor.shot.full) }
             redraw()
+        case .pan:
+            return
         }
         onChange()
     }
@@ -409,6 +737,22 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         release()
     }
 
+    /// The middle button of a mouse moves around the picture too.
+    override func otherMouseDown(with event: NSEvent) {
+        guard isZoomed, drag == nil else { return }
+        drag = .pan(last: convert(event.locationInWindow, from: nil))
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard case .pan? = drag else { return }
+        drag(to: convert(event.locationInWindow, from: nil))
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard case .pan? = drag else { return }
+        release()
+    }
+
     // MARK: The keyboard
 
     /// Does what a key does. Returns false for a key the canvas has no use for.
@@ -416,7 +760,20 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) -> Bool {
         guard let editor else { return false }
         let plain = modifiers.intersection([.command, .control, .option]).isEmpty
+        if modifiers.intersection([.command, .control, .option]) == .command {
+            switch characters {
+            case "=", "+": zoomIn(); return true
+            case "-": zoomOut(); return true
+            case "9": showAll(); return true
+            default: break
+            }
+        }
         switch code {
+        case 49:
+            // Space, held: the hand that moves around the picture.
+            guard plain else { return false }
+            hand = true
+            return true
         case 51, 117:
             guard let id = editor.selected else { return false }
             editor.remove(id)
@@ -452,6 +809,15 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         }
     }
 
+    /// A key was let go. Only Space matters: the hand is put down.
+    func keyReleased(code: UInt16) {
+        if code == 49 { hand = false }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        keyReleased(code: event.keyCode)
+    }
+
     @objc func undo(_ sender: Any?) { endTyping(keep: true); editor?.undo() }
     @objc func redo(_ sender: Any?) { endTyping(keep: true); editor?.redo() }
     @objc func copy(_ sender: Any?) { endTyping(keep: true); onCopy() }
@@ -464,12 +830,12 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     var isBusy: Bool { typing != nil || drag != nil }
 
     private func beginTyping(_ mark: Mark, isNew: Bool) {
-        guard let editor else { return }
+        guard editor != nil else { return }
         let input = NSTextField(string: mark.text)
         input.isBordered = false
         input.drawsBackground = false
         input.focusRingType = .none
-        input.font = .systemFont(ofSize: Render.pick(Render.textSizes, mark.weight) * editor.scale * zoom, weight: .bold)
+        input.font = typingFont(mark)
         input.textColor = mark.ink.rgb.ns()
         input.cell?.wraps = false
         input.cell?.isScrollable = true
@@ -482,6 +848,11 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         redraw()
         window?.makeFirstResponder(input)
         if let text = input.currentEditor() { text.selectedRange = NSRange(location: (input.stringValue as NSString).length, length: 0) }
+    }
+
+    /// The words being typed, as large as they will be drawn at the size on show.
+    private func typingFont(_ mark: Mark) -> NSFont {
+        .systemFont(ofSize: Render.pick(Render.textSizes, mark.weight) * (editor?.scale ?? 1) * zoom, weight: .bold)
     }
 
     private func placeField() {

@@ -71,6 +71,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Debug: a scratch home keeps a run out of the menu bar unless DOTSNAP_MENU=on asks for the item.
     static let disabled = App.environment["DOTSNAP_MENU"] == "off" || (App.scratchHome != nil && App.environment["DOTSNAP_MENU"] != "on")
 
+    /// Puts the item in the menu bar or takes it out, as Settings say. Without it the shortcuts still take
+    /// captures, and opening the app again shows its window.
+    func apply() {
+        if Preferences.shared.showsMenuBarIcon { install() } else { remove() }
+    }
+
+    func remove() {
+        guard let item else { return }
+        NSStatusBar.system.removeStatusItem(item)
+        self.item = nil
+    }
+
     func install() {
         guard !Self.disabled, item == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

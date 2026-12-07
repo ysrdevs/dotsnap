@@ -123,6 +123,12 @@ final class Preferences {
         set { store.set(newValue, for: "showsCard") }
     }
 
+    /// Whether the app has its item in the menu bar.
+    var showsMenuBarIcon: Bool {
+        get { flag("showsMenuBarIcon", true) }
+        set { store.set(newValue, for: "showsMenuBarIcon") }
+    }
+
     /// Whether a captured window is given a soft shadow.
     var windowShadow: Bool {
         get { flag("windowShadow", true) }

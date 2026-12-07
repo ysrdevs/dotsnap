@@ -66,6 +66,9 @@ whatever is in front. `Hotkeys.apply` registers what Settings holds: a shortcut 
 Option; the same keys twice go to the first way of capturing; keys another app holds are shown as taken.
 While a shortcut is being set in Settings the others are paused, so pressing one sets it and does not fire it.
 
+The menu bar item is there unless Settings switch it off (`showsMenuBarIcon`, `StatusItemController.apply`).
+Without it the shortcuts still fire, and opening the app again shows its window: that is the way back in.
+
 ## Captures and marks
 
 A `Shot` is one capture: when, how, from which app or screen, its size in pixels, its scale, its `Mark`s and
@@ -92,6 +95,26 @@ shows on dark pictures too.
 `Editor` is the model of the open capture: the tool, the colour, the weight, the chosen mark, a crop being
 dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the picture fitted into the pane,
 marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.
+
+### A closer look
+
+Left alone the picture is fitted into the pane and never shown larger than it was on screen (`fit`). Scrolling,
+pinching, `⌘+` and `⌘−` choose another size (`setZoom`), from the fit up to eight times the size on screen,
+about the point under the pointer; `⌘9`, or a click on the size under the picture, goes back. What is larger
+than the pane is moved (`pan`) by a drag of the Select tool on empty ground, by a drag with Space held, by the
+middle button, or by scrolling with Option held, until an edge of the picture is a margin away from the edge
+of the pane. The size and the place belong to the pane, not to the capture: another capture opens whole.
+
+Only the part in view is drawn. The untouched picture is kept as it lies in that part, at the size on show
+(`ground`), so that drawing a mark over it is a plain copy. Moving keeps what was in view and draws only the
+strips that came into it, one by one: a clip of several pieces would have the whole picture worked out again.
+From three screen pixels to one of the picture, and at whole multiples from two, pixels are drawn as plain
+squares.
+
+Working out a whole screen at a new size takes longer than a frame. So while the size is changing the picture
+is drawn in a hurry: from the nearest of the halves, quarters and eighths made in the background when a capture
+opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last change it is
+drawn once more at its best (`finishDrawing`). A window being resized does the same. Moving never hurries.
 
 ## Pins and the corner
 
@@ -130,7 +153,7 @@ without bringing its question up, so the answer is known only after it was asked
 
 ## Room for recording
 
-1.0 takes pictures only. Recording the screen is planned, and the parts are split with that in mind:
+Dotsnap takes pictures only. Recording the screen is planned, and the parts are split with that in mind:
 `ScreenSource` is the only thing that knows ScreenCaptureKit, and a stream would be one more thing it hands
 out; choosing an area or a window on the overlay is separate from what is then done with the choice; and a
 `Shot` already says what kind of capture it is and where its file is.
@@ -193,6 +216,7 @@ never asks macOS anything. Checks and pictures refuse to run without it.
 | `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `welcome`, `area`, `window`, `desk` |
 | `DOTSNAP_STEP=<number>` | How far along the scene is: how many marks are drawn, or how far an area's drag has got from 0 to 1 |
 | `DOTSNAP_SIZE=1180x760` | The window's size in such a picture |
+| `DOTSNAP_ZOOM=<per cent>`, `DOTSNAP_AT=<x>,<y>` | In a scene with a capture open: the picture that large, with that pixel of it in the middle |
 | `DOTSNAP_CAPTURE_ICON=<png>` | A picture of the menu bar icon |
 | `DOTSNAP_BACKDROP=none` | The picture with nothing behind the window |
 | `DOTSNAP_UPDATE_DEMO=<state>` with `DOTSNAP_CAPTURE_UPDATE=<png>` | A picture of the update window with a made-up release |

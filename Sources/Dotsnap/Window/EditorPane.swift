@@ -245,9 +245,11 @@ final class EditorPane: FlippedView {
     let undo = RoundButton(symbol: "arrow.uturn.backward", help: "Undo")
     let redo = RoundButton(symbol: "arrow.uturn.forward", help: "Redo")
     private let dividers = [CALayer.plain(), CALayer.plain()]
-    private let hint = Make.label(size: 12, color: Look.secondary)
+    let hint = Make.label(size: 12, color: Look.secondary)
     let apply = PillButton("Crop")
     let reset = QuietButton("Whole Picture")
+    /// The size on show while it is larger than fits. A click shows the whole picture again.
+    let zoomed = QuietButton("100%", help: "Show the whole picture again")
     private var flash: DispatchWorkItem?
     private(set) var lastSaved: URL?
 
@@ -255,7 +257,10 @@ final class EditorPane: FlippedView {
         super.init(frame: frame)
         wantsLayer = true
         status.display.unlit = nil
-        for view in [title, facts, status, copy, save, pin, grip, more, bar, canvas, hint, apply, reset] as [NSView] { addSubview(view) }
+        for view in [title, facts, status, copy, save, pin, grip, more, bar, canvas, hint, apply, reset, zoomed] as [NSView] { addSubview(view) }
+        zoomed.isHidden = true
+        zoomed.action = { [weak self] in self?.canvas.showAll() }
+        canvas.onZoom = { [weak self] in self?.refresh() }
         for tool in Tool.allCases {
             let button = ToolButton(symbol: tool.symbol, help: "\(tool.title)  (\(String(tool.key).uppercased()))") { [weak self] in
                 self?.canvas.endTyping(keep: true)
@@ -362,7 +367,17 @@ final class EditorPane: FlippedView {
         let cropping = editor.tool == .crop
         apply.isHidden = !cropping
         reset.isHidden = !cropping
-        hint.stringValue = canvas.isTyping ? "Return finishes. Shift and Return starts a new line." : editor.tool.hint
+        let closer = canvas.isZoomed
+        zoomed.isHidden = !closer
+        zoomed.title = "\(canvas.percent)%"
+        if canvas.isTyping {
+            hint.stringValue = "Return finishes. Shift and Return starts a new line."
+        } else if closer, editor.tool != .crop {
+            // Shown larger than fits, the line says how to get around: the tool's own words were read before.
+            hint.stringValue = editor.tool == .select ? "Drag the picture to move around it. Scroll to see more or less of it." : "Hold Space and drag to move around the picture."
+        } else {
+            hint.stringValue = editor.tool.hint
+        }
         if flash == nil { status.set(shot.sizeWords, lit: Look.accent) }
         needsLayout = true
     }
@@ -413,6 +428,10 @@ final class EditorPane: FlippedView {
         let foot: CGFloat = 46
         canvas.frame = CGRect(x: inset, y: 134, width: width - inset * 2, height: max(bounds.height - 134 - foot, 40))
         var right = width - inset
+        if !zoomed.isHidden {
+            right -= zoomed.fitting; zoomed.frame = CGRect(x: right, y: bounds.height - foot + 10, width: zoomed.fitting, height: QuietButton.height)
+            right -= 8
+        }
         if !apply.isHidden {
             right -= apply.fitting; apply.frame = CGRect(x: right, y: bounds.height - foot + 10, width: apply.fitting, height: PillButton.height)
             right -= 8 + reset.fitting; reset.frame = CGRect(x: right, y: bounds.height - foot + 10, width: reset.fitting, height: QuietButton.height)

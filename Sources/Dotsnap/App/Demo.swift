@@ -116,6 +116,17 @@ enum Demo {
             default:
                 pane.editor?.selected = nil
             }
+            // DOTSNAP_ZOOM=<per cent>: the picture looked at that closely, about DOTSNAP_AT=<x>,<y> of it.
+            if let percent = App.environment["DOTSNAP_ZOOM"].flatMap(Double.init), let editor = pane.editor {
+                main.root.layoutSubtreeIfNeeded()
+                let canvas = pane.canvas
+                let at = (App.environment["DOTSNAP_AT"] ?? "").split(separator: ",").compactMap { Double($0) }
+                let point = at.count == 2 ? CGPoint(x: at[0], y: at[1]) : CGPoint(x: canvas.shown.midX, y: canvas.shown.midY)
+                canvas.setZoom(CGFloat(percent) / 100 / editor.scale, around: nil)
+                let now = canvas.toView(point)
+                canvas.pan(by: CGSize(width: canvas.bounds.midX - now.x, height: canvas.bounds.midY - now.y))
+                canvas.finishDrawing()
+            }
             pane.refresh()
         }
         return main.root
