@@ -43,10 +43,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if Preferences.shared.showsCard, !MainWindow.shared.isOpen { CardController.shared.show(shot, on: screen) }
         }
         // Pinned pictures are there to be seen, so they stay in. Everything else of the app's own stays out.
-        LiveScreen.hidden = {
-            let pins = PinController.shared.windowNumbers
-            return Set(NSApp.windows.filter(\.isVisible).map { UInt32($0.windowNumber) }).subtracting(pins)
-        }
+        LiveScreen.hidden = { own(NSApp.windows, leavingIn: PinController.shared.windowNumbers) }
+    }
+
+    /// The numbers of the windows a capture leaves out: those that can be seen, but for the pins.
+    /// A window macOS has given no number is not on the screen, and is passed over: the menu bar item's
+    /// window is one of those while the menu bar has no room for it or is hidden.
+    static func own(_ windows: [NSWindow], leavingIn pins: Set<UInt32>) -> Set<UInt32> {
+        Set(windows.filter(\.isVisible).compactMap(\.screenNumber)).subtracting(pins)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -104,7 +104,7 @@ enum ScreenSelfTest {
         let primary = NSScreen.screens.first?.frame.height ?? home.frame.height
         let frame = CGRect(x: window.frame.minX, y: primary - window.frame.maxY, width: window.frame.width, height: window.frame.height)
         let bar = window.frame.height - size.height
-        let id = UInt32(window.windowNumber)
+        let id = window.screenNumber ?? 0
         let folder = App.home.appendingPathComponent("Screen", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         func keep(_ image: CGImage, _ name: String) {
@@ -168,7 +168,7 @@ enum ScreenSelfTest {
             }
             do {
                 let start = CFAbsoluteTimeGetCurrent()
-                let kept: Set<UInt32> = covered ? [id, UInt32(backdrop.windowNumber)] : [id]
+                let kept: Set<UInt32> = covered ? [id, backdrop.screenNumber ?? 0] : [id]
                 let picture = try await live.grab(screen, leavingOutAllBut: kept)
                 print(String(format: "     its screen, %@: %d × %d pixels in %.0f ms", way, picture.width, picture.height, (CFAbsoluteTimeGetCurrent() - start) * 1000))
                 check(picture.width == Int((screen.frame.width * screen.scale).rounded()) && picture.height == Int((screen.frame.height * screen.scale).rounded()), "a screen is captured at every one of its pixels (\(way))")

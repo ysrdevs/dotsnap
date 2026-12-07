@@ -129,7 +129,7 @@ enum CoreSelfTest {
         check(CaptureMode.screen.defaultShortcut.words == "⇧⌘1", "the whole screen is Shift Command 1")
         let made = Shortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: [.control, .command, .capsLock])
         check(Shortcut(saved: made.saved) == made && made.words == "⌃⌘K", "a shortcut reads back as it was kept, without the keys that do not count")
-        check(Shortcut(saved: "") == nil && Shortcut(saved: "x:y") == nil, "an empty or broken entry is no shortcut")
+        check(Shortcut(saved: "") == nil && Shortcut(saved: "x:y") == nil && Shortcut(saved: "99999999999:0") == nil, "an empty or broken entry is no shortcut")
         check(!Shortcut(keyCode: 0, modifiers: [.shift]).isUsable && !Shortcut(keyCode: 0, modifiers: []).isUsable, "a bare key, or one with Shift alone, is not a shortcut")
         check(made.menuKey == "k" && Shortcut(keyCode: UInt32(kVK_F5), modifiers: [.command]).menuKey == nil, "a menu shows the key when it is one letter")
         check(made.carbonModifiers == UInt32(cmdKey | controlKey), "the modifier keys as the system's table counts them")
@@ -862,7 +862,12 @@ enum CoreSelfTest {
         check(controller.pins.count == 2 && clear?.seeThrough == true && controller.pins.last?.window.hasShadow == false, "a window pinned with its own shadow gets no second one")
         check(controller.windowNumbers.count == 2, "each pin is a window of its own")
         let hidden = LiveScreen.hidden()
-        check(hidden.contains(UInt32(MainWindow.shared.window.windowNumber)) && hidden.isDisjoint(with: controller.windowNumbers), "a capture of the screen leaves the app's window out and pinned pictures in")
+        check(hidden.contains(MainWindow.shared.window.screenNumber ?? 0) && hidden.isDisjoint(with: controller.windowNumbers), "a capture of the screen leaves the app's window out and pinned pictures in")
+        // The menu bar item's window can call itself visible and have no number: 1.0 crashed on it at every capture.
+        let numberless = [NumberlessWindow(-1), NumberlessWindow(0), NumberlessWindow(Int(UInt32.max) + 7)]
+        check(numberless.allSatisfy { $0.isVisible && $0.screenNumber == nil }, "a window with no number has none to give")
+        check(AppDelegate.own(numberless + [MainWindow.shared.window], leavingIn: []) == [MainWindow.shared.window.screenNumber ?? 0], "and a capture passes over it")
+        numberless.forEach { $0.pretends = false }
         check(controller.pin("no-such-capture") == nil && controller.pins.count == 2, "what is gone cannot be pinned")
         if let clear { controller.close(clear) }
         check(controller.pins.count == 1, "a pin closes by itself")
@@ -1123,4 +1128,19 @@ enum CoreSelfTest {
         check((Screens.source as? MadeUpScreen) != nil, "every picture came from the made-up screen")
         check(StatusItemController.shared.item == nil, "nothing was put in the menu bar")
     }
+}
+
+/// A window that says it can be seen and has no number the window server would know, as the menu bar
+/// item's window does on a Mac whose menu bar has no room for it.
+private final class NumberlessWindow: NSWindow {
+    private let number: Int
+    init(_ number: Int) {
+        self.number = number
+        super.init(contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: true)
+        isReleasedWhenClosed = false
+    }
+    override var windowNumber: Int { number }
+    /// Off once the check is over: the window was never on a screen.
+    var pretends = true
+    override var isVisible: Bool { pretends }
 }

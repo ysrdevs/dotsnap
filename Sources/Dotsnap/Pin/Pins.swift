@@ -134,7 +134,7 @@ final class PinController {
     static let largest: CGFloat = 4
 
     /// The window numbers of the pins, so a capture of the screen can leave them in.
-    var windowNumbers: Set<UInt32> { Set(pins.map { UInt32($0.window.windowNumber) }) }
+    var windowNumbers: Set<UInt32> { Set(pins.compactMap(\.window.screenNumber)) }
 
     /// Pins a capture as it now looks, where the pointer's screen has room for it.
     @discardableResult
@@ -432,7 +432,7 @@ final class CardController {
 
     var isShowing: Bool { view != nil }
     /// The card's window number, so a capture of the screen leaves it out.
-    var windowNumber: UInt32? { window.map { UInt32($0.windowNumber) } }
+    var windowNumber: UInt32? { window?.screenNumber }
 
     func dismiss() {
         timer?.invalidate()

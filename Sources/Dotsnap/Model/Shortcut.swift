@@ -64,8 +64,8 @@ struct Shortcut: Equatable, Hashable {
     /// As it is kept in the settings: "key:modifiers". Anything else, an empty text included, is no shortcut.
     init?(saved: String) {
         let parts = saved.split(separator: ":").compactMap { UInt($0) }
-        guard parts.count == 2 else { return nil }
-        self.init(keyCode: UInt32(parts[0]), modifiers: NSEvent.ModifierFlags(rawValue: parts[1]))
+        guard parts.count == 2, let key = UInt32(exactly: parts[0]) else { return nil }
+        self.init(keyCode: key, modifiers: NSEvent.ModifierFlags(rawValue: parts[1]))
     }
 
     var saved: String { "\(keyCode):\(modifiers.rawValue)" }

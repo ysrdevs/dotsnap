@@ -30,7 +30,10 @@ ScreenCaptureKit. `MadeUpScreen` draws a screen with three windows in code, for 
 `LiveScreen` takes single pictures with `SCScreenshotManager`. A screen is a filter of that display with the
 app's own windows left out (`LiveScreen.hidden`: every visible window of the app but the pinned pictures,
 which are there to be seen), with the whole screen named as the part to take (`sourceRect`): left to itself
-the picture starts at the top left of whatever is in it, which the real screen showed with a lone window. A
+the picture starts at the top left of whatever is in it, which the real screen showed with a lone window.
+A window of the app's that macOS has given no number (`windowNumber` of -1 or 0) is passed over
+(`NSWindow.screenNumber`): the menu bar item's window can call itself visible and have none, and 1.0 stopped
+at every capture on a Mac where it did. A
 window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
 whole even where something covers it, with see-through corners. The pointer is never in a picture.
 

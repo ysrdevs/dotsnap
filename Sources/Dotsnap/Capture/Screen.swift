@@ -237,3 +237,12 @@ enum Trim {
         }
     }
 }
+
+extension NSWindow {
+    /// The number the window server knows the window by, or nil while it has none. AppKit says -1 or 0
+    /// for a window that is not on the screen, however visible it calls itself.
+    var screenNumber: UInt32? {
+        let number = windowNumber
+        return number > 0 ? UInt32(exactly: number) : nil
+    }
+}
