@@ -84,6 +84,7 @@ enum CoreSelfTest {
         kit()
         check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
+        clipboardTiff()
         geometry()
         madeUpScreen()
         await captures()

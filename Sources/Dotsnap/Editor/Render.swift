@@ -327,6 +327,18 @@ enum PictureFile {
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
+    /// The bytes of a picture as TIFF, for the clipboard: kept out of the app's memory where that is possible, and
+    /// otherwise as macOS writes them. The file is the same.
+    static func tiff(_ image: CGImage, scale: Double) -> Data? {
+        Tiff.mapped(image) { tiffByMacOS($0, scale: scale) } ?? tiffByMacOS(image, scale: scale)
+    }
+
+    static func tiffByMacOS(_ image: CGImage, scale: Double) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
+        return rep.tiffRepresentation
+    }
+
     static func flattened(_ image: CGImage, on colour: RGB = .white) -> CGImage? {
         let size = CGSize(width: image.width, height: image.height)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
