@@ -136,6 +136,18 @@ as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has
 was clear becomes white. A drag out of the app is a PNG written into a `Dragged` folder of the app's own,
 which is emptied when the app opens.
 
+### The TIFF on the clipboard
+
+It is the picture unpacked, 59 MB for a 5K screen, and the app holds it for as long as the capture is on the
+clipboard. So `Tiff` writes it into a file that has no name and hands out that file, seen as memory: macOS does
+not count it as the app's, and it is gone with the last hold on it, also after a crash. It is to the byte the
+file macOS's own writer makes, which `core` compares. That writer is still asked for the first few rows: what it
+says about the picture is taken from there, and its pixels have to be the same. It writes the whole file as it
+always did when they are not, for a small picture or one of another kind than the screen and `Render` hand over,
+and when the file cannot be written, on a full disk for one. The file holds what is on the clipboard and nothing
+else: what is under a hidden part is in neither. While the TIFF is handed over macOS makes a copy of its own,
+whose room it keeps and uses again; there is nothing the app can do about that one.
+
 ## Permissions
 
 macOS asks the user about two things, and the app never brings either question up by itself: each comes

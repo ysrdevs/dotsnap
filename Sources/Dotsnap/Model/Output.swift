@@ -13,9 +13,7 @@ enum Clipboard {
         guard let png = PictureFile.data(image, format: .png, scale: scale) else { return false }
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
-        let rep = NSBitmapImageRep(cgImage: image)
-        rep.size = CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
-        if let tiff = rep.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        if let tiff = PictureFile.tiff(image, scale: scale) { item.setData(tiff, forType: .tiff) }
         board.clearContents()
         return board.writeObjects([item])
     }
