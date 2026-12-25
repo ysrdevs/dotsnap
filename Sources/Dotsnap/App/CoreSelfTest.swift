@@ -1063,6 +1063,150 @@ enum CoreSelfTest {
         library.remove(large.id)
         library.remove(shot.id)
         main.root.layoutSubtreeIfNeeded()
+        await wholes()
+    }
+
+    /// Larger than fits, all of the picture is laid out in the background and moving it is a copy of that. What
+    /// is on show has to be what drawing it from nothing gives, whatever is done and whenever.
+    private static func wholes() async {
+        let library = Library.shared, main = MainWindow.shared, pane = main.root.editor, canvas = pane.canvas
+        // Uneven all over and clear at its corners, so that a place that is a pixel out shows.
+        func uneven(_ width: Int, _ height: Int, _ seed: Int) -> CGImage {
+            Dots.bitmap(size: CGSize(width: width, height: height), scale: 1) { context in
+                context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height), cornerWidth: 90, cornerHeight: 90, transform: nil))
+                context.clip()
+                for row in 0..<(height / 23 + 1) { for column in 0..<(width / 31 + 1) {
+                    context.setFillColor(RGB(UInt32((row * 7919 + column * 104_729 + seed) & 0xFFFFFF)).cg())
+                    context.fill(CGRect(x: column * 31, y: row * 23, width: 31, height: 23))
+                } }
+            }!
+        }
+        func bytes() -> Data? { canvas.drawnImage?.dataProvider?.data as Data? }
+        /// Whether what is on show is what is drawn without any of it kept. Leaves nothing kept behind.
+        func isTrue() -> Bool {
+            let shown = bytes()
+            canvas.forgetWhole()
+            canvas.forgetGround()
+            canvas.redraw()
+            return shown != nil && shown == bytes()
+        }
+        func hold() { Thread.sleep(forTimeInterval: 0.1) }
+        func ready() async -> Bool { await until { canvas.isWholeReady && !canvas.isHurried } }
+
+        let first = library.add(uneven(3600, 2200, 1), mode: .screen, source: "Whole", scale: 2)
+        let second = library.add(uneven(3600, 2200, 9_999), mode: .screen, source: "Whole", scale: 2)
+        main.edit(first.id)
+        main.root.layoutSubtreeIfNeeded()
+        guard let editor = pane.editor else { check(false, "a capture is open to move about"); return }
+        check(!canvas.isWholeReady, "a capture that is shown whole has nothing laid out beside it")
+        // Below a pixel of the screen for each of the picture, whatever this screen's pixels are.
+        let life = 1 / canvas.dotScale
+        for size in [life * 0.97, life * 0.873, life * 0.75, canvas.fit * 1.05] where size > canvas.fit * 1.01 {
+            canvas.setZoom(size, around: CGPoint(x: 200, y: 100))
+            check(canvas.isHurried && !canvas.isWholeWanted, "while the size changes nothing is laid out")
+            let made = await ready()
+            check(made, "at rest all of the picture is laid out at the size on show")
+            var same = true
+            for (dx, dy) in [(-37.0, 12.0), (5.0, -64.0), (120.0, 90.0), (-3.0, -3.0), (-9000.0, -9000.0), (60.0, 45.0), (9000.0, 0.0)] {
+                canvas.pan(by: CGSize(width: dx, height: dy))
+                // Held by an edge it does not move, and nothing was drawn.
+                if !canvas.isWholeInUse { canvas.redraw() }
+                let kept = canvas.isWholeInUse
+                same = isTrue() && kept && same
+                _ = await ready()
+            }
+            check(same, "and moved about with it at \(canvas.percent)%, the picture is to the byte what drawing it from nothing gives")
+        }
+
+        // A window dragged larger or smaller hurries too, and the size of the picture can be the same after it.
+        canvas.hurry()
+        canvas.redraw()
+        let again = await until { !canvas.isHurried }
+        check(again && isTrue(), "with nothing left to work out the best picture is back as soon as all is at rest")
+
+        // Moved before it is ready: at its best at once, as without it.
+        canvas.setZoom(life * 0.9)
+        canvas.pan(by: CGSize(width: -20, height: 10))
+        check(!canvas.isHurried && !canvas.isWholeReady && isTrue(), "a move right after a change of size is drawn at its best without waiting")
+        // The size has rested and the picture is being laid out: changed again meanwhile.
+        for change in ["size", "crop", "mark", "window", "capture"] {
+            canvas.setZoom(life * 0.9)
+            canvas.finishDrawing()
+            canvas.setZoom(life * 0.8)
+            // Held up here, the main thread sees nothing of what was made until the change is done.
+            canvas.restNow()
+            check(canvas.isHurried && !canvas.isWholeReady, "the fast picture stays on show while the best is worked out")
+            let frame = main.window.frame
+            switch change {
+            case "size": canvas.setZoom(life * 0.7)
+            case "crop":
+                editor.tool = .crop
+                editor.cropDraft = CGRect(x: 211, y: 133, width: 3301, height: 2007)
+                editor.applyCrop()
+            case "mark": editor.add(Mark(kind: .box, a: CGPoint(x: 300, y: 300), b: CGPoint(x: 1300, y: 900)))
+            case "window": main.window.setFrame(CGRect(origin: frame.origin, size: CGSize(width: frame.width - 90, height: frame.height - 70)), display: true); main.root.layoutSubtreeIfNeeded()
+            default:
+                main.edit(second.id)
+                canvas.setZoom(life * 0.8)
+            }
+            hold()
+            let rested = await ready()
+            check(rested && isTrue(), "with another \(change) meanwhile, it is the new one that is shown at its best")
+            _ = await ready()
+            canvas.pan(by: CGSize(width: -31, height: -17))
+            check(isTrue(), "and moved")
+            main.window.setFrame(frame, display: true)
+            main.root.layoutSubtreeIfNeeded()
+        }
+
+        // One that comes when another is wanted already is not taken for it.
+        canvas.setZoom(life * 0.8)
+        canvas.restNow()
+        hold()
+        canvas.setZoom(life * 0.7)
+        canvas.restNow()
+        await until { canvas.isWholeReady }
+        canvas.finishDrawing()
+        check(canvas.isWholeInUse && isTrue(), "one that comes too late is not taken for the one that is wanted")
+
+        // It is let go of when it is of no use.
+        main.edit(first.id)
+        main.root.layoutSubtreeIfNeeded()
+        check(!canvas.isWholeReady, "another capture has none of it")
+        canvas.setZoom(life * 0.8)
+        var made = await ready()
+        for size in [life, life * 1.5] {
+            canvas.setZoom(size)
+            canvas.finishDrawing()
+            check(made && !canvas.isWholeWanted, "from a pixel for a pixel on, where moving is quick without, there is none")
+        }
+        canvas.setZoom(life * 0.8)
+        made = await ready()
+        main.root.show(.settings)
+        check(made && !canvas.isWholeReady, "none is kept while Settings is open")
+        main.root.show(.capture)
+        canvas.redraw()
+        check(isTrue(), "and the picture is as it was after it")
+        made = await ready()
+        canvas.redraw()
+        main.close()
+        check(made && !canvas.isWholeReady, "nor once the window is closed")
+        canvas.redraw()
+        check(!canvas.isWholeWanted, "and none is made then")
+        main.show(.capture)
+        canvas.pan(by: CGSize(width: -31, height: -17))
+        check(isTrue(), "opened again, it moves as before")
+        // Closed while the best picture is being worked out: the fast one is not what is left.
+        canvas.setZoom(life * 0.7)
+        canvas.restNow()
+        main.close()
+        let done = await until { !canvas.isHurried }
+        check(done && !canvas.isWholeReady && isTrue(), "a window closed too soon is left with the picture at its best")
+        main.show(.capture)
+        canvas.showAll()
+        library.remove(first.id)
+        library.remove(second.id)
+        main.root.layoutSubtreeIfNeeded()
     }
 
     // MARK: Pins and the corner

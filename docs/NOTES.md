@@ -113,10 +113,20 @@ strips that came into it, one by one: a clip of several pieces would have the wh
 From three screen pixels to one of the picture, and at whole multiples from two, pixels are drawn as plain
 squares.
 
+Even one strip has Core Graphics work out the whole picture at the new size, which takes several frames. So as
+soon as a picture larger than fits is at rest, all of it is laid out once at that size in the background
+(`whole`), and from then on it is the ground: moving is a plain copy. It is made only where the picture is
+shrunk: from a pixel of the screen for each of the picture on Core Graphics is quick without, and this way it
+never holds more than the picture does. It belongs to one capture, crop, size and screen, and is let go of
+when any of them changes, when Settings is opened and when the window closes. Until it is there, and where it
+cannot be had, the strips above are what is drawn.
+
 Working out a whole screen at a new size takes longer than a frame. So while the size is changing the picture
-is drawn in a hurry: from the nearest of the halves, quarters and eighths made in the background when a capture
-opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last change it is
-drawn once more at its best (`finishDrawing`). A window being resized does the same. Moving never hurries.
+is drawn in a hurry: from the nearest of the halves, quarters and eighths made in the background when a
+capture opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last
+change it is drawn once more at its best (`finishDrawing`), from the same `whole` where there can be one: the
+fast picture stays until that is made, and the window is not held up. A window being resized does the same.
+Moving never hurries.
 
 ## Pins and the corner
 
