@@ -18,6 +18,8 @@ final class Library {
     private var pictures: [String: CGImage] = [:]
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
+    /// Captures marked or cropped in this run: the file of their small copy may still be the one from before.
+    private var changed: Set<String> = []
     private var veils: [String: Veil] = [:]
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
@@ -38,6 +40,11 @@ final class Library {
         shots = read.filter { FileManager.default.fileExists(atPath: pictureFile($0.id).path) }
         if selected == nil { selected = shots.first?.id }
         announce()
+    }
+
+    /// Does `work` in line with the files being written. For checks: a slow disk, or a look at what is there.
+    func inLine(_ work: @escaping @Sendable () -> Void) {
+        writer.async(execute: work)
     }
 
     private func pictureFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).png") }
@@ -117,7 +124,7 @@ final class Library {
     /// A small copy for the list, with the marks on it.
     func thumb(_ id: String) -> CGImage? {
         if let made = thumbs[id] { return made }
-        if let read = PictureFile.read(thumbFile(id)) {
+        if !changed.contains(id), let read = PictureFile.read(thumbFile(id)) {
             thumbs[id] = read
             return read
         }
@@ -135,6 +142,7 @@ final class Library {
         guard let at = shots.firstIndex(where: { $0.id == shot.id }), shots[at] != shot else { return }
         shots[at] = shot
         thumbs[shot.id] = nil
+        changed.insert(shot.id)
         let small = thumbFile(shot.id)
         writer.async { try? FileManager.default.removeItem(at: small) }
         keep()
@@ -174,6 +182,7 @@ final class Library {
         pictures[id] = nil
         veils[id] = nil
         thumbs[id] = nil
+        changed.remove(id)
         recent.removeAll { $0 == id }
         let files = [pictureFile(id), thumbFile(id)]
         writer.async { files.forEach { try? FileManager.default.removeItem(at: $0) } }

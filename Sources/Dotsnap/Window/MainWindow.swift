@@ -15,6 +15,10 @@ final class Sidebar: FlippedView {
         var onClick: (() -> Void)?
         var onMenu: ((NSEvent) -> Void)?
         var onDrag: ((NSEvent) -> Void)?
+        /// The small picture.
+        var picture: CGImage? {
+            didSet { if picture !== oldValue { withoutAnimation { thumb.contents = picture } } }
+        }
         var selected = false { didSet { layer?.backgroundColor = selected ? Look.button.cg() : nil } }
         private var down: CGPoint?
 
@@ -110,41 +114,48 @@ final class Sidebar: FlippedView {
     required init?(coder: NSCoder) { fatalError() }
 
     /// The small line under a capture's name: when it was taken.
-    static func facts(for shot: Shot, now: Date = Date()) -> String {
-        ShotWords.when(shot.date, now: now)
+    static func facts(for shot: Shot, now: Date = Date(), with formats: ShotWords.Formats = .init()) -> String {
+        ShotWords.when(shot.date, now: now, with: formats)
     }
 
     func refresh() {
         let library = Library.shared
         if rows.map(\.id) != library.shots.map(\.id) {
-            rows.forEach { $0.removeFromSuperview() }
-            rows = library.shots.map { shot in
-                let row = Row(id: shot.id)
-                row.onClick = { [weak self] in
-                    Library.shared.selected = shot.id
-                    self?.onChoose()
-                }
-                row.onMenu = { [weak self, weak row] event in
-                    guard let self, let row else { return }
-                    NSMenu.popUpContextMenu(self.menu(for: shot.id), with: event, for: row)
-                }
-                row.onDrag = { [weak row] event in
-                    guard let row else { return }
-                    DragSource.shared.begin(shot.id, from: row, frame: row.thumbFrame, event: event)
-                }
-                list.addSubview(row)
-                return row
-            }
+            // A row belongs to one capture for good. Those that stay are kept, whatever comes or goes around them.
+            let there = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            rows = library.shots.map { there[$0.id] ?? row(for: $0.id) }
+            list.subviews = rows
         }
+        let formats = ShotWords.Formats()
         for (row, shot) in zip(rows, library.shots) {
             row.selected = shot.id == library.selected
-            row.name.stringValue = shot.title
-            row.facts.stringValue = Self.facts(for: shot)
-            row.setAccessibilityLabel("\(shot.title), \(Self.facts(for: shot))")
-            withoutAnimation { row.thumb.contents = library.thumb(shot.id) }
+            let facts = Self.facts(for: shot, with: formats)
+            if row.name.stringValue != shot.title || row.facts.stringValue != facts {
+                row.name.stringValue = shot.title
+                row.facts.stringValue = facts
+                row.setAccessibilityLabel("\(shot.title), \(facts)")
+            }
+            row.picture = library.thumb(shot.id)
         }
         none.isHidden = !rows.isEmpty
         needsLayout = true
+    }
+
+    private func row(for id: String) -> Row {
+        let row = Row(id: id)
+        row.onClick = { [weak self] in
+            Library.shared.selected = id
+            self?.onChoose()
+        }
+        row.onMenu = { [weak self, weak row] event in
+            guard let self, let row else { return }
+            NSMenu.popUpContextMenu(self.menu(for: id), with: event, for: row)
+        }
+        row.onDrag = { [weak row] event in
+            guard let row else { return }
+            DragSource.shared.begin(id, from: row, frame: row.thumbFrame, event: event)
+        }
+        return row
     }
 
     override func layout() {
