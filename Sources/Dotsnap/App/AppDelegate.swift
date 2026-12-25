@@ -55,7 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Set(windows.filter(\.isVisible).compactMap(\.screenNumber)).subtracting(pins)
     }
 
+    /// The app is on its way out, and its windows with it.
+    private(set) static var quitting = false
+
     func applicationWillTerminate(_ notification: Notification) {
+        Self.quitting = true
+        defer { Self.quitting = false }
         MainWindow.shared.root.editor.canvas.endTyping(keep: true)
         Capturer.settle()
         Hotkeys.release()

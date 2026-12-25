@@ -41,6 +41,14 @@ enum CoreSelfTest {
         }!
     }
 
+    /// Saves a capture by hand and waits for the file.
+    private static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil) -> Result<URL, Exporter.Failure> {
+        var answer = Result<URL, Exporter.Failure>.failure(.write("No answer came."))
+        Exporter.save(id, format: format, to: folder) { answer = $0 }
+        Library.shared.settle()
+        return answer
+    }
+
     private static func wait(_ seconds: Double) async {
         try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
     }
@@ -99,6 +107,7 @@ enum CoreSelfTest {
         windowAndSettings()
         welcome()
         await about()
+        savingByHand()
         await permission()
         timing()
         nothingAsked()
@@ -567,8 +576,11 @@ enum CoreSelfTest {
         // Saved by itself and by hand at the same moment: the first one asked for has the first name.
         release = hold()
         let twice = await capture(newer)
-        releaseSoon(release)
-        let byHand = twice.map { Exporter.save($0.id) }
+        var byHand: Result<URL, Exporter.Failure>?
+        if let twice { Exporter.save(twice.id) { byHand = $0 } }
+        check(byHand == nil && saved().isEmpty, "saving by hand does not wait for a capture that is still to be saved by itself")
+        release()
+        Capturer.settle()
         let plainName = twice.map { ShotWords.fileName($0.date) } ?? ""
         check(Set(saved().map(\.lastPathComponent)) == ["\(plainName).png", "\(plainName) 2.png"], "a capture saved by itself and by hand at once is there twice")
         if case .success(let file)? = byHand { check(file.lastPathComponent == "\(plainName) 2.png", "and the one saved by hand has the 2") } else { check(false, "and the one saved by hand has the 2") }
@@ -690,6 +702,7 @@ enum CoreSelfTest {
             var shots: [(shot: Shot, picture: CGImage)] = []
             var files: [String: Data] = [:]
             var held = Held.words("start \(seed)")
+            var asked = 0, answered = 0
             func fail(_ what: String) { wrong.append("seed \(seed), step \(steps): \(what)") }
             func packed(_ image: CGImage?, _ format: FileFormat = .png) -> Data? { image.flatMap { PictureFile.data($0, format: format, scale: 2) } }
             /// What the folder has to hold: names go to whoever asks first.
@@ -750,7 +763,11 @@ enum CoreSelfTest {
                     held = .picture(packed(Render.image(shot, picture: picture)) ?? Data(), of: nil)
                 case 13:
                     guard let at else { continue }
-                    if case .failure = Exporter.save(shots[at].shot.id) { fail("not saved") }
+                    asked += 1
+                    Exporter.save(shots[at].shot.id) { result in
+                        answered += 1
+                        if case .failure = result { fail("not saved") }
+                    }
                     note(shots[at].shot, shots[at].picture)
                 case 14:
                     preferences.copiesAfterCapture = Int.random(in: 0..<4, using: &chance) > 0
@@ -785,7 +802,7 @@ enum CoreSelfTest {
             library.writeFile = normally
             AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
             if !holds() { fail("the wrong thing on the clipboard in the end") }
-            if library.waiting != 0 || library.underway != nil { fail("something still on its way in the end") }
+            if library.waiting != 0 || library.underway != nil || asked != answered { fail("something still on its way in the end") }
             let there = Dictionary(uniqueKeysWithValues: saved().map { ($0.lastPathComponent, (try? Data(contentsOf: $0)) ?? Data()) })
             if there != files { fail("\(there.count) saved files and not the \(files.count) there should be") }
             let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) }
@@ -805,6 +822,285 @@ enum CoreSelfTest {
         preferences.savesAfterCapture = false
         library.clear()
         emptySaved()
+    }
+
+    // MARK: Saving by hand
+
+    /// Save, pressed anywhere: the file is made away from the main thread, holds the capture as it was at that
+    /// moment whatever comes after, and is spoken of once it is there.
+    private static func savingByHand() {
+        let library = Library.shared, preferences = Preferences.shared, files = FileManager.default
+        let main = MainWindow.shared, pane = main.root.editor, corner = CardController.shared
+        let folder = preferences.saveFolder, aside = App.home.appendingPathComponent("Put away", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? files.moveItem(at: folder, to: aside)
+        let normally = Exporter.writeFile, limit = preferences.historyLimit
+        defer {
+            Exporter.writeFile = normally
+            preferences.historyLimit = limit
+            library.clear()
+            library.settle()
+            corner.dismiss()
+            main.close()
+            try? files.removeItem(at: folder)
+            try? files.moveItem(at: aside, to: folder)
+        }
+        /// Everything in the folder, a file that is only there for a while or out of sight included.
+        func names() -> [String] { ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+        func bytes(_ name: String?) -> Data? { name.flatMap { try? Data(contentsOf: folder.appendingPathComponent($0)) } }
+        func empty() { try? files.removeItem(at: folder) }
+        /// Holds up everything that is packed or saved until it is let go.
+        func hold() -> () -> Void {
+            let gate = DispatchSemaphore(value: 0)
+            library.inBackground { gate.wait() }
+            return { gate.signal() }
+        }
+        let hidden = Mark(kind: .hide, a: CGPoint(x: 40, y: 40), b: CGPoint(x: 200, y: 140))
+        let picture = HandedScreen.picture(7000)
+        func take(_ marks: [Mark], crop: CGRect? = nil) -> Shot {
+            var shot = library.add(picture, mode: .area, source: "Test", scale: 2)
+            shot.marks = marks
+            shot.crop = crop
+            library.update(shot)
+            library.settle()
+            return shot
+        }
+        /// The bytes the file had when it was made on the spot, from what the library draws for a copy or a pin.
+        func onTheSpot(_ shot: Shot, _ format: FileFormat = .png) -> Data? { library.rendered(shot.id).flatMap { PictureFile.data($0, format: format, scale: shot.scale) } }
+        func open(_ shot: Shot) {
+            main.edit(shot.id)
+            pane.say("NOTHING YET")
+        }
+        func canReveal() -> Bool { pane.moreItems().first { $0.title == "Show Saved File in Finder" }?.isEnabled == true }
+        var said: String { pane.status.display.text }
+
+        // Nothing is said, and nothing is there, before the file is.
+        var every: [Mark] = Mark.Kind.allCases.enumerated().map { index, kind in
+            var mark = Mark(kind: kind, a: CGPoint(x: 30 + index * 40, y: 30 + index * 20), b: CGPoint(x: 130 + index * 40, y: 100 + index * 20), ink: Ink.allCases[index], weight: index % 3 + 1)
+            mark.text = "Look here\nand here"
+            mark.number = 12
+            return mark
+        }
+        var blurred = hidden
+        blurred.style = .blur
+        every.append(blurred)
+        for format in FileFormat.allCases {
+            let shot = take(every, crop: CGRect(x: 10, y: 10, width: 440, height: 290))
+            open(shot)
+            let release = hold()
+            pane.savePicture(format)
+            check(names().isEmpty && said == "NOTHING YET" && pane.lastSaved == nil && !canReveal(), "Save as \(format.title) holds nothing up, and says nothing while there is no file to show")
+            release()
+            library.settle()
+            check(said == "SAVED" && names() == ["\(ShotWords.fileName(shot.date)).\(format.ext)"] && pane.lastSaved?.lastPathComponent == names().first && canReveal(), "once the file is there it says so, and can show it")
+            check(onTheSpot(shot, format) != nil && bytes(names().first) == onTheSpot(shot, format), "it has the bytes it would have, made on the spot, with every kind of mark")
+            empty()
+        }
+
+        // The same bytes also while the main thread draws the same marks.
+        let busy = take(every)
+        open(busy)
+        let calm = onTheSpot(busy)
+        var steady = true
+        for _ in 0..<20 {
+            pane.savePicture(.png)
+            for _ in 0..<4 { steady = steady && Render.image(busy, picture: picture).flatMap { PictureFile.data($0, format: .png, scale: 2) } == calm }
+        }
+        library.settle()
+        check(steady && names().count == 20 && names().allSatisfy { bytes($0) == calm }, "twenty files written while the window draws the same capture are all the same")
+        empty()
+
+        // Whatever is done to the capture right after, the file is of the moment Save was pressed.
+        let after: [(String, (Shot) -> Void)] = [
+            ("marked", { shot in
+                guard let editor = pane.editor else { return }
+                editor.add(blurred)
+                editor.commit()
+            }),
+            ("cropped", { shot in
+                var cropped = shot
+                cropped.crop = CGRect(x: 5, y: 5, width: 60, height: 40)
+                library.update(cropped)
+            }),
+            ("undone", { _ in pane.editor?.undo() }),
+            ("without its marks", { _ in pane.editor?.clearMarks() }),
+            ("deleted", { shot in library.remove(shot.id) }),
+            ("gone with the whole history", { _ in library.clear() }),
+            ("too old for the history", { _ in
+                preferences.historyLimit = 1
+                library.add(HandedScreen.picture(7002), mode: .area, source: "Test", scale: 2)
+                preferences.historyLimit = limit
+            }),
+        ]
+        for (what, change) in after {
+            let shot = take([])
+            open(shot)
+            pane.editor?.add(hidden)
+            pane.editor?.commit()
+            let wanted = onTheSpot(library.shot(shot.id) ?? shot)
+            let release = hold()
+            pane.savePicture(nil)
+            change(shot)
+            check(library.shot(shot.id)?.marks != [hidden] || library.shot(shot.id)?.crop != nil, "a capture is \(what) right after Save, which waits for nothing")
+            release()
+            library.settle()
+            check(wanted != nil && names().count == 1 && bytes(names().first) == wanted, "and the file is as it was when Save was pressed")
+            empty()
+        }
+
+        // One that is not in memory any more is read from the history's file, which may be gone a moment later.
+        let old = take([hidden])
+        let oldBytes = onTheSpot(old)
+        for number in 0..<6 { library.add(HandedScreen.picture(7010 + number), mode: .area, source: "Test", scale: 2) }
+        library.settle()
+        var release = hold()
+        (main.root.sidebar.menu(for: old.id).items.first { $0.title == "Save" } as? ActionItem)?.fire()
+        library.clear()
+        release()
+        library.settle()
+        check(oldBytes != nil && names().count == 1 && bytes(names().first) == oldBytes && !files.fileExists(atPath: library.folder.appendingPathComponent("\(old.id).png").path), "Save in the list writes a capture that was not open, though its history is cleared right after")
+        empty()
+
+        // What is hidden is nowhere in what is written, and nothing else is written.
+        let secret = take([hidden])
+        open(secret)
+        var seen: [Data] = [], besides: [String] = []
+        Exporter.writeFile = { data, file in
+            seen.append(data)
+            besides += (try? FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)) ?? []
+            try normally(data, file)
+        }
+        pane.savePicture(nil)
+        library.settle()
+        Exporter.writeFile = normally
+        let shown = Pixels(names().first.flatMap { PictureFile.read(folder.appendingPathComponent($0)) }), under = Pixels(picture)
+        let same = (45..<195).reduce(0) { $0 + (shown?[$1, 90] == under?[$1, 90] ? 1 : 0) }
+        check(seen == [onTheSpot(secret)] && besides.isEmpty && names().count == 1, "one file is written, once, and nothing beside it on the way")
+        check(shown != nil && same < 15, "and what was hidden is not in it")
+        empty()
+
+        // Two at once: in order, each under its own name.
+        let twice = take([hidden])
+        open(twice)
+        release = hold()
+        pane.savePicture(.png)
+        pane.savePicture(.jpeg)
+        pane.savePicture(.png)
+        release()
+        library.settle()
+        let base = ShotWords.fileName(twice.date)
+        check(names() == ["\(base) 2.png", "\(base).jpg", "\(base).png"] && bytes("\(base).png") == bytes("\(base) 2.png"), "Save pressed three times at once gives three files, none over another")
+        check(pane.lastSaved?.lastPathComponent == "\(base) 2.png", "and the last one is the one to show")
+        empty()
+
+        // Another capture is open by the time the file is there.
+        let another = take([])
+        open(twice)
+        release = hold()
+        pane.savePicture(nil)
+        open(another)
+        release()
+        library.settle()
+        check(names() == ["\(base).png"] && said == "NOTHING YET" && pane.lastSaved == nil && !canReveal(), "a capture opened meanwhile is not said to be saved, nor is the other one's file shown for it")
+        open(twice)
+        release = hold()
+        pane.savePicture(nil)
+        open(another)
+        open(twice)
+        release()
+        library.settle()
+        check(said == "SAVED" && pane.lastSaved?.lastPathComponent == "\(base) 2.png", "but back on the first one, it is")
+        empty()
+
+        // The app quits, or its window closes, right after Save, with a slow folder.
+        Exporter.writeFile = { data, file in
+            usleep(80_000)
+            try normally(data, file)
+        }
+        open(twice)
+        pane.savePicture(nil)
+        pane.savePicture(.jpeg)
+        check(names().isEmpty, "a slow folder holds nothing up")
+        main.close()
+        AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        check(names() == ["\(base).jpg", "\(base).png"] && bytes("\(base).png") == onTheSpot(twice), "an app that quits right after Save has written the files first")
+        Exporter.writeFile = normally
+        empty()
+
+        // What goes wrong is told, in the same words, wherever the user is by then.
+        func fails(_ what: String, _ words: String, _ prepare: () -> Void, _ undo: () -> Void) {
+            for moved in [false, true] {
+                Exporter.reported = nil
+                open(another)
+                open(twice)
+                let release = hold()
+                pane.savePicture(nil)
+                if moved { open(another) }
+                prepare()
+                release()
+                library.settle()
+                undo()
+                check(Exporter.reported?.hasPrefix(words) == true && said == (moved ? "NOTHING YET" : "NOT SAVED") && pane.lastSaved == nil, "\(what) is told\(moved ? " with another capture open too, and not as if it were about that one" : ""): \(words)")
+            }
+            check(!names().contains { $0.hasPrefix("Dotsnap") }, "and leaves no part of a file")
+        }
+        fails("a full disk", "The file could not be written", { Exporter.writeFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) } }, { Exporter.writeFile = normally })
+        fails("a folder that cannot be made", "The folder \(folder.path) cannot be written to", { empty(); try? Data().write(to: folder) }, { empty() })
+        fails("a folder that takes no files", "The file could not be written", {
+            try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        }, { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) })
+        fails("a folder taken away while the file was packed", "The file could not be written", {
+            Exporter.writeFile = { data, file in
+                try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                try normally(data, file)
+            }
+        }, { Exporter.writeFile = normally })
+        Exporter.reported = nil
+        open(twice)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        release = hold()
+        pane.savePicture(nil)
+        empty()
+        release()
+        library.settle()
+        check(names() == ["\(base).png"] && said == "SAVED" && Exporter.reported == nil, "a folder taken away before that is made again")
+        empty()
+
+        // The card in the corner, and a pin.
+        corner.show(twice)
+        corner.view?.setHovering(true)
+        var view = corner.view
+        release = hold()
+        view?.save.action?()
+        check(view?.said == "" && view?.save.isHidden == true && names().isEmpty, "Save on the card says nothing yet either, and cannot be pressed twice")
+        release()
+        library.settle()
+        check(view?.said == "SAVED" && names() == ["\(base).png"], "until the file is there")
+        empty()
+        Exporter.writeFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        corner.show(twice)
+        view = corner.view
+        view?.save.action?()
+        library.settle()
+        check(view?.said == "NOT SAVED" && Exporter.reported == nil, "the card says so itself when it goes wrong")
+        corner.show(twice)
+        corner.view?.save.action?()
+        corner.show(another)
+        library.settle()
+        check(corner.view?.said == "" && Exporter.reported?.hasPrefix("The file could not be written") == true, "and once it is gone it is told all the same, and not on the next card")
+        Exporter.reported = nil
+        corner.show(twice)
+        corner.view?.save.action?()
+        AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        check(Exporter.reported != nil, "also when the app quits")
+        Exporter.writeFile = normally
+        if let pin = PinController.shared.pin(twice.id) {
+            (PinController.shared.menu(for: pin).items.first { $0.title == "Save" } as? ActionItem)?.fire()
+            PinController.shared.closeAll()
+            library.settle()
+            check(bytes("\(base).png") == onTheSpot(twice), "Save on a pin writes the same file, though the pin is closed right after")
+        }
     }
 
     // MARK: Drawing
@@ -945,14 +1241,14 @@ enum CoreSelfTest {
         let library = Library.shared
         let shot = library.add(clear, mode: .window, source: "Charts", scale: 2, date: date)
         let target = App.home.appendingPathComponent("Elsewhere", isDirectory: true)
-        guard case .success(let first) = Exporter.save(shot.id, to: target) else { check(false, "a capture can be saved"); return }
+        guard case .success(let first) = save(shot.id, to: target) else { check(false, "a capture can be saved"); return }
         check(first.lastPathComponent == "Dotsnap 2026-12-06 at 14.03.22.png" && PictureFile.read(first)?.width == clear.width, "a capture is saved whole, in a folder that is made if need be")
-        guard case .success(let again) = Exporter.save(shot.id, format: .jpeg, to: target) else { check(false, "a capture can be saved as JPEG"); return }
-        guard case .success(let third) = Exporter.save(shot.id, to: target) else { check(false, "a capture can be saved twice"); return }
+        guard case .success(let again) = save(shot.id, format: .jpeg, to: target) else { check(false, "a capture can be saved as JPEG"); return }
+        guard case .success(let third) = save(shot.id, to: target) else { check(false, "a capture can be saved twice"); return }
         check(again.pathExtension == "jpg" && third.lastPathComponent.hasSuffix("at 14.03.22 2.png"), "saved again it never writes over the first")
         let blocked = folder.appendingPathComponent("b.png").appendingPathComponent("inside")
-        if case .failure(.folder) = Exporter.save(shot.id, to: blocked) { check(true, "a folder that cannot be made is said so") } else { check(false, "a folder that cannot be made is said so") }
-        if case .failure(.nothing) = Exporter.save("no-such-capture") { check(true, "a capture that is gone cannot be saved") } else { check(false, "a capture that is gone cannot be saved") }
+        if case .failure(.folder) = save(shot.id, to: blocked) { check(true, "a folder that cannot be made is said so") } else { check(false, "a folder that cannot be made is said so") }
+        if case .failure(.nothing) = save("no-such-capture") { check(true, "a capture that is gone cannot be saved") } else { check(false, "a capture that is gone cannot be saved") }
 
         // Dragging out.
         let dragged = Exporter.dragFile(shot.id)
@@ -1183,8 +1479,10 @@ enum CoreSelfTest {
         pane.copyPicture()
         check(clipboardSize() == CGSize(width: 600, height: 500) && pane.status.display.text == "COPIED", "Copy puts the cropped, marked picture on the clipboard and says so in dots")
         pane.savePicture(nil)
+        library.settle()
         check(pane.lastSaved.flatMap { PictureFile.read($0) }.map { $0.width == 600 && $0.height == 500 } == true && pane.status.display.text == "SAVED", "Save writes the same picture")
         pane.savePicture(.jpeg)
+        library.settle()
         check(pane.lastSaved?.pathExtension == "jpg", "or a JPEG when asked")
         let dragsBefore = DragSource.shared.started
         if let event = NSEvent.mouseEvent(with: .leftMouseDragged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
@@ -1534,6 +1832,7 @@ enum CoreSelfTest {
         let folder = Preferences.shared.saveFolder
         let before = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).count
         view.save.action?()
+        library.settle()
         check(view.said == "SAVED" && ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).count == before + 1, "Save saves and says so")
         let drags = DragSource.shared.started
         if let event = NSEvent.mouseEvent(with: .leftMouseDragged, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {

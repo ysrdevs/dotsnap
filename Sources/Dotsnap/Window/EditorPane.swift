@@ -466,17 +466,20 @@ final class EditorPane: FlippedView {
     func savePicture(_ format: FileFormat?) {
         guard let editor else { return }
         canvas.endTyping(keep: true)
-        switch Exporter.save(editor.shot.id, format: format) {
-        case .success(let file):
-            lastSaved = file
-            say("SAVED")
-        case .failure(let failure):
-            say("NOT SAVED")
-            guard App.scratchHome == nil else { return }
-            let alert = NSAlert()
-            alert.messageText = "The picture was not saved"
-            alert.informativeText = failure.localizedDescription
-            if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+        let id = editor.shot.id
+        Exporter.save(id, format: format) { [weak self] result in
+            guard let self else { return }
+            // Another capture may be open by now: the word and the file are not about that one.
+            let isOpen = Library.shared.selected == id
+            switch result {
+            case .success(let file):
+                guard isOpen else { return }
+                self.lastSaved = file
+                self.say("SAVED")
+            case .failure(let failure):
+                if isOpen { self.say("NOT SAVED") }
+                Exporter.report(failure, on: self.window)
+            }
         }
     }
 
