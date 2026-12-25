@@ -85,6 +85,7 @@ enum CoreSelfTest {
         check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
         geometry()
+        await openAtLogin()
         madeUpScreen()
         await captures()
         history()
@@ -95,7 +96,6 @@ enum CoreSelfTest {
         await closer()
         pins()
         await card()
-        await openAtLogin()
         windowAndSettings()
         welcome()
         await about()
@@ -1236,7 +1236,8 @@ enum CoreSelfTest {
         check(!main.isOpen, "the window closes")
     }
 
-    /// Open at Login, with a made-up macOS that answers late and changes its mind.
+    /// Open at Login, with a made-up macOS that answers late and changes its mind. Before anything else shows
+    /// Settings, as that asks the real one.
     private static func openAtLogin() async {
         let real = LoginItem.ask, mac = MadeUpLoginList()
         LoginItem.ask = { mac.answer() }
@@ -1355,6 +1356,7 @@ enum CoreSelfTest {
         LoginItem.look()
         await until { LoginItem.state == .off }
         main.root.show(.capture)
+        main.close()
     }
 
     /// The page a new user sees first, and the same permissions in Settings.
