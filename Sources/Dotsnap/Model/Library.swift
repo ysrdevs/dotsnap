@@ -18,8 +18,7 @@ final class Library {
     private var pictures: [String: CGImage] = [:]
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
-    /// Captures whose marks or cropping were changed in this run. The small file of one is not read again: the
-    /// writer may not have come to taking the old one away, and that one shows what may since have been hidden.
+    /// Captures marked or cropped in this run: the file of their small copy may still be the one from before.
     private var changed: Set<String> = []
     private var veils: [String: Veil] = [:]
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
@@ -43,6 +42,11 @@ final class Library {
         announce()
     }
 
+    /// Does `work` in line with the files being written. For checks: a slow disk, or a look at what is there.
+    func inLine(_ work: @escaping @Sendable () -> Void) {
+        writer.async(execute: work)
+    }
+
     private func pictureFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).png") }
     private func thumbFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).small.png") }
 
@@ -59,11 +63,6 @@ final class Library {
     /// Waits until everything asked for so far is on disk. For checks, and before the app quits.
     func flush() {
         writer.sync {}
-    }
-
-    /// Does `work` in line with the files being written. For checks: a slow disk, or a look at what is there.
-    func inLine(_ work: @escaping @Sendable () -> Void) {
-        writer.async(execute: work)
     }
 
     /// Takes in a new capture, puts it first and chooses it.
