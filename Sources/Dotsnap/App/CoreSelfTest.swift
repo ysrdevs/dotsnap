@@ -1,5 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
+import IOSurface
+import Metal
 
 /// The checks of everything but updates, on a made-up Mac: `Dotsnap --self-test core`, with DOTSNAP_HOME set.
 ///
@@ -94,6 +96,7 @@ enum CoreSelfTest {
         canvas()
         await closer()
         pins()
+        await pinColours()
         await card()
         windowAndSettings()
         welcome()
@@ -1117,6 +1120,160 @@ enum CoreSelfTest {
         MainWindow.shared.root.editor.pinPicture()
         check(controller.pins.count == 1 && MainWindow.shared.root.editor.status.display.text == "PINNED", "the Pin button pins the open capture")
         controller.closeAll()
+    }
+
+    /// A pin's layer is handed the picture already in the screen's colours. It has to look as it does when Core
+    /// Animation is left to turn it, to the byte, on every kind of screen and at every size of the pin.
+    private static func pinColours() async {
+        let library = Library.shared
+        let controller = PinController.shared
+        let screens: [(String, NSColorSpace)] = [("a P3", .displayP3), ("an Adobe RGB", .adobeRGB1998)] + (NSScreen.main?.colorSpace.map { [("this Mac's", $0)] } ?? [])
+        let whole = MadeUpScreen().whole()
+        let window = Trim.shadowed(MadeUpScreen().picture(of: MadeUpScreen.charts), scale: 2) ?? whole
+        func cut(_ width: Int, _ height: Int) -> CGImage { whole.cropping(to: CGRect(x: 301, y: 203, width: width, height: height))! }
+        for (name, space) in screens {
+            var worst = 0, turned = true
+            for picture in [cut(800, 500), window] {
+                // As a pin is made: whatever colours a capture has, it is drawn in sRGB first.
+                guard let drawn = Dots.bitmap(size: CGSize(width: picture.width, height: picture.height), scale: 1, { Render.put(picture, in: CGRect(x: 0, y: 0, width: picture.width, height: picture.height), $0) }),
+                      let surface = PinView.turned(drawn, into: space.cgColorSpace!) else { turned = space.cgColorSpace == whole.colorSpace; continue }
+                for zoom in [0.2, 0.37, 0.5, 1, 1.37, 4] as [CGFloat] {
+                    let (a, b) = autoreleasepool { (pinned(drawn, drawn, zoom, space.cgColorSpace!), pinned(surface, drawn, zoom, space.cgColorSpace!)) }
+                    worst = max(worst, a.isEmpty || a.count != b.count ? 255 : zip(a, b).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) })
+                }
+            }
+            check(turned && worst == 0, "on \(name) screen a pin looks as it does when Core Animation turns its colours, from a fifth to four times its size (\(worst) of 255 apart at most)")
+        }
+
+        // Odd sizes, and rows with room left over at their ends.
+        let p3 = NSColorSpace.displayP3.cgColorSpace!
+        var odd: [String] = []
+        for (width, height) in [(1, 1), (1, 200), (200, 1), (3, 65), (333, 127), (601, 129), (1023, 641)] {
+            let picture = Dots.bitmap(size: CGSize(width: width, height: height), scale: 1) { context in
+                Render.put(cut(width, height), in: CGRect(x: 0, y: 0, width: width, height: height), context)
+                context.setBlendMode(.copy)
+                context.setFillColor(RGB(0xE04020).cg(0.4))
+                context.fill(CGRect(x: 0, y: height / 2, width: width / 2, height: height))
+            }!
+            if PinView.turned(picture, into: p3).flatMap(held) != inOne(picture, p3) { odd.append("\(width)x\(height)") }
+        }
+        // Moved to another screen, a pin is seen there before it is turned again: the surface has to say what it holds.
+        let tagged = PinView.turned(plain(40, 40), into: p3).flatMap { IOSurfaceCopyValue($0, kIOSurfaceColorSpace) }
+        check(tagged.flatMap { CGColorSpace(propertyListPlist: $0) } == p3, "what is turned says which colours it holds")
+        check(odd.isEmpty, "every strip is in its place, at odd sizes and with clear parts too \(odd.joined(separator: " "))")
+
+        // Where it cannot be done, or need not be, Core Animation is handed the picture as it always was.
+        check(PinView.turned(cut(40, 40), into: CGColorSpace(name: CGColorSpace.extendedDisplayP3)!) == nil && PinView.turned(cut(40, 40), into: CGColorSpaceCreateDeviceGray()) == nil, "colours that cannot be drawn in are left to Core Animation")
+        check(PinView.turned(plain(PinView.longest + 1, 2), into: p3) == nil && PinView.turned(plain(PinView.longest, 2), into: p3) != nil, "and so is a picture longer than any graphics chip is sure to take")
+        check(PinView.turned(plain(40, 40), into: CGColorSpace(name: CGColorSpace.sRGB)!) == nil, "on an sRGB screen there is nothing to turn")
+
+        // The pin itself: marks, crop and Hide, moved between screens, and gone when it is closed.
+        let secret = plain(900, 600, stripes: true)
+        var shot = library.add(secret, mode: .area, source: "Pins", scale: 2)
+        shot.marks = [Mark(kind: .hide, a: CGPoint(x: 100, y: 100), b: CGPoint(x: 700, y: 400), ink: .red, weight: 3), Mark(kind: .box, a: CGPoint(x: 80, y: 80), b: CGPoint(x: 720, y: 420), ink: .blue, weight: 2)]
+        shot.crop = CGRect(x: 50, y: 50, width: 801, height: 501)
+        library.update(shot)
+        guard let drawn = library.rendered(shot.id), let view = controller.pin(shot.id), let panel = controller.pins.last?.window else { check(false, "a marked capture is pinned"); return }
+        check(view.picture.bytes() == drawn.bytes(), "Copy is given the same picture as a saved file")
+        /// The layer holds the picture in the colours of `space`, or the picture itself where they are its own.
+        func holds(_ space: NSColorSpace) -> Bool {
+            guard let colours = space.cgColorSpace else { return false }
+            if let surface = view.handed as? IOSurface { return held(surface) == inOne(drawn, colours) }
+            return view.handed != nil && (view.handed as! CGImage) === view.picture && colours == drawn.colorSpace
+        }
+        check(panel.colorSpace.map(holds) == true, "a pin's layer holds the capture as it now looks, cropped and marked, in the window's colours")
+        /// Gives a pin's window the colours of another screen. AppKit tells the views of a window it moves to one,
+        /// but not when the colours are set by hand as here.
+        func put(_ view: PinView, on space: NSColorSpace) {
+            view.window?.colorSpace = space
+            view.viewDidChangeBackingProperties()
+        }
+        put(view, on: .displayP3)
+        check(view.handed is IOSurface && holds(.displayP3), "on a screen with other colours it is turned again")
+        let first = view.handed as? IOSurface
+        controller.zoom(view, to: 0.4)
+        controller.zoom(view, to: 2)
+        check(first != nil && view.handed as? IOSurface === first, "at another size it is not")
+        put(view, on: .sRGB)
+        check(holds(.sRGB) && !(view.handed is IOSurface), "on an sRGB screen the picture itself is handed over")
+        put(view, on: .adobeRGB1998)
+        check(view.handed is IOSurface && holds(.adobeRGB1998), "and turned once more after that")
+        if let surface = view.handed as? IOSurface, let bytes = held(surface) {
+            // The stripes are pure black and white: where they are hidden there is neither.
+            var left = 0
+            for y in stride(from: 100, to: 300, by: 7) { for x in 100..<600 { let v = bytes[(y * 801 + x) * 4]; if v < 20 || v > 235 { left += 1 } } }
+            check(left == 0, "nothing of what Hide covers is in what a pin holds")
+        }
+
+        // A picture that is not in memory, several pins, and all of them closed.
+        let more = (0..<5).map { library.add(cut(500 + $0, 300), mode: .area, source: "Pins", scale: 2).id }
+        library.flush()
+        check(controller.pin(shot.id)?.picture.bytes() == drawn.bytes(), "a capture read back from its file is pinned the same")
+        more.forEach { controller.pin($0) }
+        weak var gone: PinView?
+        weak var go: IOSurface?
+        autoreleasepool {
+            for pin in controller.pins { put(pin.view, on: .displayP3) }
+            gone = controller.pins.last?.view
+            go = controller.pins.last?.view.handed as? IOSurface
+        }
+        check(controller.pins.count == 7 && Set(controller.pins.compactMap { ($0.view.handed as? IOSurface).map(IOSurfaceGetID) }).count == 7 && go != nil, "every pin has memory of its own")
+        autoreleasepool { controller.closeAll() }
+        CATransaction.flush()
+        await until { gone == nil && go == nil }
+        check(controller.pins.isEmpty && gone == nil && go == nil, "and closed, they let go of it")
+        ([shot.id] + more).forEach(library.remove)
+    }
+
+    /// What a surface holds, row by row, without the room at the ends of its rows.
+    private static func held(_ surface: IOSurface) -> [UInt8]? {
+        guard surface.lock(options: .readOnly, seed: nil) == KERN_SUCCESS else { return nil }
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        return (0..<surface.height).flatMap { UnsafeRawBufferPointer(start: surface.baseAddress + $0 * surface.bytesPerRow, count: surface.width * 4) }
+    }
+
+    /// A picture's bytes in the colours of `space`, drawn all at once.
+    private static func inOne(_ picture: CGImage, _ space: CGColorSpace) -> [UInt8]? {
+        let width = picture.width, height = picture.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let context = CGContext(data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        context?.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context == nil ? nil : bytes
+    }
+
+    /// One for all that is drawn to compare: a run gets only so many.
+    private static let chip = MTLCreateSystemDefaultDevice().flatMap { device in device.makeCommandQueue().map { (device: device, queue: $0) } }
+
+    /// What Core Animation makes of a pin of `picture` whose layer was handed `contents`, on a screen with the
+    /// colours of `space`, at `zoom` of the screen's pixels to one of the picture.
+    private static func pinned(_ contents: Any, _ picture: CGImage, _ zoom: CGFloat, _ space: CGColorSpace) -> [UInt8] {
+        let width = max(Int((CGFloat(picture.width) * zoom).rounded()), 1), height = max(Int((CGFloat(picture.height) * zoom).rounded()), 1)
+        let about = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        about.usage = [.renderTarget, .shaderRead]
+        about.storageMode = .shared
+        guard let chip, let texture = chip.device.makeTexture(descriptor: about) else { return [] }
+        let renderer = CARenderer(mtlTexture: texture, options: [kCARendererColorSpace: space, kCARendererMetalCommandQueue: chip.queue])
+        let plate = CALayer.plain(), layer = CALayer.plain()
+        plate.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        plate.cornerRadius = 6
+        plate.masksToBounds = true
+        layer.frame = plate.frame
+        layer.contentsGravity = .resize
+        layer.contents = contents
+        plate.addSublayer(layer)
+        renderer.layer = plate
+        renderer.bounds = plate.frame
+        CATransaction.flush()
+        renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+        renderer.addUpdate(renderer.bounds)
+        renderer.render()
+        renderer.endFrame()
+        let done = chip.queue.makeCommandBuffer()
+        done?.commit()
+        done?.waitUntilCompleted()
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        texture.getBytes(&bytes, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        return bytes
     }
 
     private static func card() async {

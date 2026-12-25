@@ -1,4 +1,5 @@
 import AppKit
+import IOSurface
 
 /// A window with no frame of its own that floats above the others and stays where it is put.
 final class FloatingPanel: NSPanel {
@@ -39,6 +40,8 @@ final class PinView: FlippedView {
     var onZoom: (CGFloat) -> Void = { _ in }
 
     private let image = CALayer.plain()
+    /// The colours the layer's picture was made for.
+    private var shown: CGColorSpace?
     let close = RoundButton(symbol: "xmark", help: "Close")
     private var hovering = false { didSet { refresh() } }
     private var tracking: NSTrackingArea?
@@ -52,7 +55,6 @@ final class PinView: FlippedView {
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.masksToBounds = true
-        image.contents = picture
         image.contentsGravity = .resize
         layer?.addSublayer(image)
         close.pointSize = 8
@@ -63,6 +65,65 @@ final class PinView: FlippedView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Hands the layer the picture as it looks in the colours of the window it is in.
+    func show() {
+        let space = window?.colorSpace?.cgColorSpace
+        guard image.contents == nil || space != shown else { return }
+        shown = space
+        withoutAnimation { image.contents = space.flatMap { Self.turned(picture, into: $0) } ?? picture }
+    }
+
+    /// For checks: what the layer was handed.
+    var handed: Any? { image.contents }
+
+    /// The window is on a screen with other colours, or its screen was given others.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        // Until it is first shown the window is still being placed, and may yet end up on another screen.
+        if image.contents != nil { show() }
+    }
+
+    /// The longest side of a picture that is turned here: every graphics chip takes one this long in one piece.
+    nonisolated static let longest = 8192
+
+    /// A picture turned into the colours of a screen, in memory the window server reads where it is.
+    ///
+    /// Core Animation does this to every `CGImage` it is handed, on the main thread and one core. Here it is
+    /// done by the same drawing, a strip to a core, and comes out the same to the byte. The surface has to hold
+    /// the screen's own colours: one in the picture's, left to the graphics chip to turn, looks different when
+    /// the pin is any size but its own. Nil where there is nothing to turn or it cannot be done: then the layer
+    /// is handed the picture itself.
+    nonisolated static func turned(_ picture: CGImage, into space: CGColorSpace) -> IOSurface? {
+        let width = picture.width, height = picture.height
+        guard space != picture.colorSpace, space.model == .rgb, max(width, height) <= longest, let tag = space.copyPropertyList(),
+              let surface = IOSurface(properties: [.width: width, .height: height, .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32RGBA])
+        else { return nil }
+        // Which colours it holds: without this it would be taken for whatever a screen it is moved to has.
+        IOSurfaceSetValue(surface, kIOSurfaceColorSpace, tag)
+        guard surface.lock(options: [], seed: nil) == KERN_SUCCESS else { return nil }
+        defer { surface.unlock(options: [], seed: nil) }
+        let count = min(ProcessInfo.processInfo.activeProcessorCount, (height + 63) / 64)
+        // All strips are made ready before one is drawn, so that there is never a picture with one missing.
+        let strips = (0..<count).compactMap { index -> (context: CGContext, part: CGImage)? in
+            let top = height * index / count, rows = height * (index + 1) / count - top
+            guard let part = picture.cropping(to: CGRect(x: 0, y: top, width: width, height: rows)),
+                  let context = CGContext(data: surface.baseAddress + top * surface.bytesPerRow, width: width, height: rows, bitsPerComponent: 8, bytesPerRow: surface.bytesPerRow, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            return (context, part)
+        }
+        guard strips.count == count else { return nil }
+        // Each strip is one core's alone.
+        nonisolated(unsafe) let ready = strips
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            let (context, part) = ready[index]
+            context.setBlendMode(.copy)
+            context.interpolationQuality = .none
+            context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+            context.flush()
+        }
+        return surface
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -172,6 +233,7 @@ final class PinController {
             NSMenu.popUpContextMenu(self.menu(for: view), with: event, for: view)
         }
         pins.append(Pin(view: view, window: window, zoom: zoom))
+        view.show()
         window.orderFrontRegardless()
         return view
     }
