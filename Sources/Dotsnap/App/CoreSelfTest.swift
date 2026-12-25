@@ -100,6 +100,7 @@ enum CoreSelfTest {
         await about()
         await permission()
         timing()
+        await firstMark()
         nothingAsked()
         return SelfTest.finish()
     }
@@ -1435,6 +1436,145 @@ enum CoreSelfTest {
         about.close()
         let last = await until { about.window == nil }
         check(last, "and it is put away again")
+    }
+
+    /// The small picture with the first mark on it is drawn on a bare one made beforehand. It has to be used,
+    /// be the same to the byte as one drawn from the whole picture, and never be a picture of anything else.
+    private static func firstMark() async {
+        let library = Library.shared
+        let main = MainWindow.shared
+        let canvas = main.root.editor.canvas
+        func bytes(_ image: CGImage?) -> [UInt8] {
+            guard let image, let data = image.dataProvider?.data else { return [] }
+            return [UInt8](UnsafeBufferPointer(start: CFDataGetBytePtr(data), count: CFDataGetLength(data)))
+        }
+        func bare(_ shot: Shot, _ picture: CGImage) -> (frame: CGRect, image: CGImage)? {
+            var bare = shot
+            bare.marks = []
+            return Render.thumb(bare, picture: picture).map { (shot.frame.integral, $0) }
+        }
+        /// Whether a capture's small picture is what drawing it from nothing gives.
+        func same(_ shot: Shot, _ picture: CGImage, _ veil: Veil?) -> Bool {
+            let quick = bytes(Render.thumb(shot, picture: picture, veil: veil))
+            return !quick.isEmpty && quick == bytes(Render.thumb(shot, picture: picture))
+        }
+
+        // Every kind of mark, whole and cropped, large, small, long, and with clear parts.
+        let screen = MadeUpScreen().whole()
+        let clear = Trim.shadowed(plain(900, 610, stripes: true), scale: 2) ?? plain(900, 610)
+        for (name, picture) in [("a whole screen", screen), ("a window with its shadow", clear), ("a capture smaller than a small picture", plain(203, 97, stripes: true)), ("a long strip", plain(2999, 41, stripes: true))] {
+            let w = CGFloat(picture.width), h = CGFloat(picture.height)
+            var wrong: [String] = []
+            for crop in [nil, CGRect(x: (w * 0.1).rounded(), y: (h * 0.2).rounded(), width: (w * 0.63).rounded(), height: (h * 0.57).rounded())] {
+                var shot = Shot(mode: .screen, width: picture.width, height: picture.height, scale: 2)
+                shot.crop = crop
+                let veil = Veil(picture)
+                veil.small = bare(shot, picture)
+                if !same(shot, picture, veil) { wrong.append("no marks") }
+                for kind in [Mark.Kind.arrow, .line, .box, .text, .highlight, .hide, .step] {
+                    for style in kind == .hide ? Mark.HideStyle.allCases : [.pixelate] {
+                        var mark = Mark(kind: kind, a: CGPoint(x: w * 0.15, y: h * 0.25), b: CGPoint(x: w * 0.55, y: h * 0.7), ink: .orange, weight: 2)
+                        mark.style = style
+                        mark.text = "Words"
+                        mark.number = 3
+                        shot.marks.append(mark)
+                        if !same(shot, picture, veil) { wrong.append("\(kind) \(crop == nil ? "whole" : "cropped")") }
+                    }
+                }
+            }
+            check(wrong.isEmpty, "\(name): the small picture drawn on the one made beforehand is to the byte what drawing it from nothing gives\(wrong.isEmpty ? "" : ": \(wrong)")")
+        }
+
+        // It is used where it fits, and only there.
+        var shot = Shot(mode: .screen, width: screen.width, height: screen.height, scale: 2)
+        let veil = Veil(screen)
+        let size = Render.thumb(shot, picture: screen).map { ($0.width, $0.height) } ?? (1, 1)
+        veil.small = (shot.frame.integral, plain(size.0, size.1, .black))
+        func isBlack(_ picture: CGImage, side: CGFloat = 320) -> Bool {
+            bytes(Render.thumb(shot, picture: picture, veil: veil, side: side)).enumerated().allSatisfy { $0.offset % 4 == 3 || $0.element == 0 }
+        }
+        check(isBlack(screen), "the one made beforehand is what the small picture is drawn on")
+        check(!isBlack(screen, side: 200), "but not for a small picture of another size")
+        check(!isBlack(MadeUpScreen().whole()), "nor of another picture")
+        shot.crop = CGRect(x: 0, y: 0, width: screen.width / 2, height: screen.height / 2)
+        check(!isBlack(screen), "nor of another part")
+
+        // In the window: one is made for each capture that is opened, after the smaller copies.
+        main.show(.capture)
+        let first = library.add(plain(5120, 2880, stripes: true), mode: .screen, source: "First", scale: 2)
+        main.edit(first.id)
+        main.root.layoutSubtreeIfNeeded()
+        guard let editor = canvas.editor, editor.shot.id == first.id, library.veil(first.id) === editor.veil else { check(false, "the list and the editor share one veil"); return }
+        func stands(_ what: String) {
+            check(library.shot(first.id) == editor.shot && same(editor.shot, editor.picture, library.veil(first.id)), "\(what): the list's picture is to the byte what drawing it from nothing gives")
+        }
+        func draw(_ tool: Tool, _ from: CGPoint, _ to: CGPoint) {
+            editor.selected = nil
+            editor.tool = tool
+            canvas.press(at: canvas.toView(from))
+            canvas.drag(to: canvas.toView(to))
+            canvas.release()
+        }
+        check(editor.veil.small == nil, "a capture just opened has no bare small picture yet")
+        draw(.box, CGPoint(x: 400, y: 400), CGPoint(x: 1500, y: 1100))
+        check(editor.shot.marks.count == 1, "and a mark need not wait for it")
+        stands("a mark drawn before it is there")
+        let ready = await until { editor.veil.small != nil }
+        check(ready && canvas.halvesReady >= 4, "it comes after the smaller copies, a moment after the capture is opened")
+        check(editor.veil.small?.frame == first.full && bytes(editor.veil.small?.image) == bytes(bare(first, editor.picture)?.image), "without the mark drawn meanwhile")
+        draw(.arrow, CGPoint(x: 700, y: 2000), CGPoint(x: 2600, y: 1500))
+        stands("a mark drawn once it is there")
+        var quick = Double.infinity
+        for _ in 0..<5 {
+            let begin = CFAbsoluteTimeGetCurrent()
+            _ = Render.thumb(editor.shot, picture: editor.picture, veil: editor.veil)
+            quick = min(quick, (CFAbsoluteTimeGetCurrent() - begin) * 1000)
+        }
+        print(String(format: "     the list's picture of a whole screen is drawn again in %.2f ms", quick))
+        check(quick < 10, "which takes no whole screen's shrinking")
+        draw(.hide, CGPoint(x: 3000, y: 300), CGPoint(x: 4600, y: 1700))
+        stands("a part hidden")
+        editor.undo()
+        stands("undone")
+        editor.redo()
+        stands("and done again")
+        editor.tool = .crop
+        editor.cropDraft = CGRect(x: 301, y: 207, width: 2503, height: 1999)
+        editor.applyCrop()
+        stands("cropped")
+        editor.undo()
+        stands("uncropped")
+        editor.redo()
+
+        // Another capture has its own, and a cropped one opened again has one of the part that is kept.
+        let other = library.add(plain(3000, 2000, RGB(0x30D158)), mode: .screen, source: "Other", scale: 2)
+        main.edit(other.id)
+        let another = await until { canvas.editor?.veil.small != nil }
+        check(another && canvas.editor?.shot.id == other.id && canvas.editor?.veil !== editor.veil && canvas.editor.map { same($0.shot, $0.picture, $0.veil) } == true, "another capture gets one of its own")
+        library.veil(first.id)?.small = nil
+        main.edit(first.id)
+        let again = await until { canvas.editor?.veil.small != nil }
+        check(again && canvas.editor?.shot.crop != nil && canvas.editor?.veil.small?.frame == canvas.editor?.shot.frame.integral, "a cropped capture opened again gets one of the part that is kept")
+        check(canvas.editor.map { !$0.shot.marks.isEmpty && bytes($0.veil.small?.image) == bytes(bare($0.shot, $0.picture)?.image) } == true, "with none of the marks that are on it")
+        // Gone over quickly, one capture's never ends up with another.
+        for _ in 0..<6 {
+            main.edit(other.id)
+            main.edit(first.id)
+        }
+        main.edit(other.id)
+        await wait(0.6)
+        var mixed = 0
+        for id in [first.id, other.id] {
+            guard let shot = library.shot(id), let picture = library.picture(id), same(shot, picture, library.veil(id)) else { mixed += 1; continue }
+        }
+        check(mixed == 0, "and captures gone over quickly do not get each other's")
+        // What is under a hidden part can be seen in it, so it is never written.
+        library.flush()
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []
+        check(files.filter { $0.hasPrefix(first.id) }.allSatisfy { $0 == "\(first.id).png" || $0 == "\(first.id).small.png" }, "it is in no file")
+        library.remove(other.id)
+        library.remove(first.id)
+        main.root.layoutSubtreeIfNeeded()
     }
 
     private static func nothingAsked() {

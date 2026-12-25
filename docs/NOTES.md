@@ -93,6 +93,12 @@ it covers, or one blurred (`Hidden`). What is copied or saved holds only that; t
 not in it. A highlight multiplies its colour into the picture, as a marker pen does, with a thin wash so it
 shows on dark pictures too.
 
+The small picture in the list is drawn again after every change. Shrinking a whole screen for it takes several
+frames, so once a capture is open the bare picture is made that small in the background, after the halves
+(`Veil.small`), and the marks are drawn on a copy of it. It is used only for the same picture, part and size;
+without it, as right after a new cropping, the whole picture is shrunk on the spot. It shows what is under
+hidden parts, so it stays in memory and is never written.
+
 `Editor` is the model of the open capture: the tool, the colour, the weight, the chosen mark, a crop being
 dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the picture fitted into the pane,
 marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.

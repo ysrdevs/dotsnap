@@ -4,6 +4,9 @@ import CoreImage
 /// The versions of a picture that hidden parts are cut from, each made once and kept while the picture is open.
 final class Veil {
     let picture: CGImage
+    /// The part of the picture that is kept, bare and as small as the list shows it, made in the background when
+    /// a capture opens (`CanvasView`). In memory only: what is under a hidden part can be seen in it.
+    var small: (frame: CGRect, image: CGImage)?
     private var pixelated: [Int: CGImage] = [:]
     private var blurred: [Int: CGImage] = [:]
     private static let filters = CIContext(options: [.cacheIntermediates: false])
@@ -104,10 +107,22 @@ enum Render {
         guard frame.width >= 1, frame.height >= 1 else { return nil }
         let factor = min(side / max(frame.width, frame.height), 1)
         let size = CGSize(width: max((frame.width * factor).rounded(), 1), height: max((frame.height * factor).rounded(), 1))
+        // Shrinking a whole screen takes several frames. Where that was done beforehand, for this very part and
+        // size, a plain copy of it gives the same pixels.
+        var ready: CGImage?
+        if let veil, veil.picture === picture, let small = veil.small, small.frame == frame,
+           small.image.width == Int(size.width), small.image.height == Int(size.height) { ready = small.image }
         return Dots.bitmap(size: size, scale: 1) { context in
+            if let ready {
+                context.saveGState()
+                context.interpolationQuality = .none
+                put(ready, in: CGRect(origin: .zero, size: size), context)
+                context.restoreGState()
+            }
             context.scaleBy(x: size.width / frame.width, y: size.height / frame.height)
             context.translateBy(x: -frame.minX, y: -frame.minY)
-            draw(shot, picture: picture, veil: veil ?? Veil(picture), in: context)
+            let veil = veil ?? Veil(picture)
+            if ready == nil { draw(shot, picture: picture, veil: veil, in: context) } else { marks(shot, veil: veil, in: context) }
         }
     }
 

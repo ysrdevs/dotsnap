@@ -277,6 +277,25 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.halvesFor == id else { return }
                 self.halves = ready
+                self.prepareSmall()
+            }
+        }
+    }
+
+    /// Makes the bare picture as small as the list shows it, once the halves are there and the capture is still
+    /// the one that is open. The list draws its small copy again the moment a mark is let go, and so the first
+    /// one need not wait for a whole screen to be shrunk.
+    private func prepareSmall() {
+        guard let editor else { return }
+        let id = editor.shot.id
+        let picture = editor.picture
+        var bare = editor.shot
+        bare.marks = []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, bare] in
+            guard let small = Render.thumb(bare, picture: picture) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.halvesFor == id else { return }
+                self.editor?.veil.small = (bare.frame.integral, small)
             }
         }
     }
