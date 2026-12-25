@@ -31,8 +31,6 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
 
     private let field = CALayer.plain()
     private let sheet = CALayer.plain()
-    /// What the picture is drawn into, over and over, for the window server to read from.
-    let surfaces = Surfaces()
     private var fieldKey = ""
     /// The untouched picture as it lies in the part of the view it is shown in, at the size on show. Made
     /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
@@ -66,6 +64,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// more at its best.
     private var hurried = false
     private var finish: DispatchWorkItem?
+    /// What the pointer does is being drawn, from the button going down until it is let go.
+    private var following = false
     private var typing: (field: NSTextField, mark: Mark, isNew: Bool)?
 
     static let margin: CGFloat = 28
@@ -85,10 +85,6 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         layer?.addSublayer(sheet)
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.redraw() }
-        }
-        // With the window closed only what it opens with is kept, once whatever closing it draws is drawn.
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.async { if self?.window?.isVisible == false { self?.surfaces.rest() } }
         }
     }
 
@@ -212,9 +208,10 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     }
 
     /// For checks: the picture as it was last drawn, and a way to have it drawn from nothing.
-    var drawnImage: CGImage? { sheet.contents.flatMap { ($0 as? IOSurface).map(Surfaces.image) ?? ($0 as! CGImage) } }
-    /// For checks: what the layer was handed.
+    var drawnImage: CGImage? { sheet.contents.flatMap { ($0 as? IOSurface).map(Dots.image) ?? ($0 as! CGImage) } }
+    /// For checks: what the layer was handed, and a way to have no surface to be had, as when memory is short.
     var handed: Any? { sheet.contents }
+    var refusesSurfaces = false
     func forgetGround() { ground = nil }
 
     /// Keeps the middle where the edges let it be, so that moving back starts at once.
@@ -369,11 +366,6 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         report()
     }
 
-    override func viewDidHide() {
-        super.viewDidHide()
-        surfaces.rest()
-    }
-
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
         finishDrawing()
@@ -393,11 +385,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// and the crop frame.
     func redraw() {
         guard let editor, bounds.width > 0 else {
-            withoutAnimation {
-                sheet.isHidden = true
-                sheet.contents = nil
-            }
-            surfaces.letGo()
+            withoutAnimation { sheet.isHidden = true }
             return
         }
         let scale = dotScale
@@ -547,10 +535,12 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 context.restoreGState()
             }
         }
-        // In a pool of its own: what was on show is let go of here and now, however often one event draws.
+        // While the button is held the picture goes into a surface, made for this one drawing. All else, and a
+        // drag where none can be had, is a picture for the layer to copy: slower, the same bytes. The pool lets
+        // go of what was on show here and now, however often one event draws.
         autoreleasepool {
-            // Where no surface can be had the layer is handed a picture to copy, which is slower and looks the same.
-            let image: Any? = surfaces.bitmap(size: seen.size, scale: drawScale, paint) ?? Dots.bitmap(size: seen.size, scale: drawScale, paint)
+            let surface = following && !hurried && !refusesSurfaces ? Dots.surface(size: seen.size, scale: drawScale, paint) : nil
+            let image: Any? = surface ?? Dots.bitmap(size: seen.size, scale: drawScale, paint)
             withoutAnimation {
                 sheet.isHidden = false
                 sheet.frame = seen
@@ -560,7 +550,6 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 sheet.contents = image
             }
         }
-        if window?.isVisible != true { surfaces.rest() }
     }
 
     // MARK: The pointer
@@ -585,6 +574,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// The pointer went down at a point of the view. The mouse calls this, and so do the checks.
     func press(at viewPoint: CGPoint, clicks: Int = 1) {
         guard let editor else { return }
+        following = true
+        defer { following = false }
         if typing != nil {
             endTyping(keep: true)
             // A click away from the words only finishes them.
@@ -652,6 +643,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
 
     func drag(to viewPoint: CGPoint, shift: Bool = false) {
         guard let editor, let drag else { return }
+        following = true
+        defer { following = false }
         var point = toPicture(viewPoint)
         let full = editor.shot.full
         switch drag {
@@ -703,6 +696,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     }
 
     func release() {
+        // What is left on show is drawn once more as everything at rest is, unless letting go drew it already.
+        defer { if sheet.contents is IOSurface { redraw() } }
         guard let editor, let drag else { return }
         self.drag = nil
         switch drag {
