@@ -48,8 +48,9 @@ enum Capturer {
             case .area, .window:
                 // The screens are taken first and shown still, so what is chosen is what was there when the
                 // shortcut was pressed: an open menu stays open in the picture.
+                let list = ScreenList()
                 var frozen: [(ScreenInfo, CGImage)] = []
-                for screen in screens { frozen.append((screen, try await source.grab(screen))) }
+                for screen in screens { frozen.append((screen, try await source.grab(screen, from: list))) }
                 let windows = source.windows()
                 guard let pick = await OverlayController.shared.pick(mode: mode, screens: frozen, windows: windows) else { return nil }
                 switch pick {
