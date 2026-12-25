@@ -210,7 +210,27 @@ enum Trim {
     static func crop(_ picture: CGImage, to rect: CGRect, scale: CGFloat) -> CGImage? {
         let pixels = pixelRect(rect, scale: scale).intersection(CGRect(x: 0, y: 0, width: picture.width, height: picture.height))
         guard pixels.width >= 1, pixels.height >= 1 else { return nil }
-        return picture.cropping(to: pixels)
+        // The whole screen is the picture itself.
+        guard pixels.width < CGFloat(picture.width) || pixels.height < CGFloat(picture.height) else { return picture }
+        return picture.cropping(to: pixels).map(owned)
+    }
+
+    /// The same picture with pixels of its own. A part cut out of a picture keeps the whole of it in memory
+    /// for as long as the part is held, and a capture is held by the history, the editor and its pins.
+    ///
+    /// Nothing is converted: the copy has the colour space, the kind of pixel and the pixels of the part. A
+    /// kind that cannot be drawn into as it is stays the part it was.
+    static func owned(_ part: CGImage) -> CGImage {
+        guard part.decode == nil, let space = part.colorSpace,
+              let context = CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: part.bitsPerComponent, bytesPerRow: 0, space: space, bitmapInfo: part.bitmapInfo.rawValue) else { return part }
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .none
+        context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        guard let made = context.makeImage(), made.bitmapInfo == part.bitmapInfo, made.bitsPerPixel == part.bitsPerPixel, let pixels = made.dataProvider else { return part }
+        // A picture that says how much brighter than white it goes would be fitted to what its colour space says.
+        if #available(macOS 15, *), max(made.contentHeadroom, 1) != max(part.contentHeadroom, 1) { return part }
+        // Put together by hand, so that how it is to be smoothed and matched to a screen stays as it was too.
+        return CGImage(width: made.width, height: made.height, bitsPerComponent: made.bitsPerComponent, bitsPerPixel: made.bitsPerPixel, bytesPerRow: made.bytesPerRow, space: space, bitmapInfo: made.bitmapInfo, provider: pixels, decode: nil, shouldInterpolate: part.shouldInterpolate, intent: part.renderingIntent) ?? part
     }
 
     static func pixelRect(_ rect: CGRect, scale: CGFloat) -> CGRect {

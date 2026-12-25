@@ -85,9 +85,11 @@ enum CoreSelfTest {
         check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
         geometry()
+        ownPixels()
         madeUpScreen()
         await captures()
         await captureButton()
+        await screenLetGo()
         history()
         marks()
         arrows()
@@ -205,6 +207,90 @@ enum CoreSelfTest {
             check(pixels[pixels.width / 2, pixels.height - Int(Trim.shadowBottom * 2) + 12].a > 20, "the shadow is darkest under the window")
         } else {
             check(false, "a shadowed window can be read")
+        }
+    }
+
+    /// The bytes of a picture's own pixels, row by row, without what pads a row.
+    private static func raw(_ image: CGImage) -> [UInt8] {
+        guard let data = image.dataProvider?.data as Data? else { return [] }
+        let row = image.width * image.bitsPerPixel / 8
+        guard data.count >= (image.height - 1) * image.bytesPerRow + row else { return [] }
+        return (0..<image.height).flatMap { data[$0 * image.bytesPerRow..<$0 * image.bytesPerRow + row] }
+    }
+
+    /// An area has pixels of its own, the very ones under it, in every kind of picture a screen may come as.
+    private static func ownPixels() {
+        let width = 203, height = 97
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!, wide = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+        let measured = CGColorSpace(calibratedRGBWhitePoint: [0.95, 1, 1.08], blackPoint: [0, 0, 0], gamma: [2.1, 2.2, 2.3], matrix: [0.45, 0.24, 0.02, 0.34, 0.68, 0.12, 0.16, 0.08, 0.92])
+        // A display's own profile, as macOS hands it over.
+        let display = (measured?.copyICCData()).flatMap { CGColorSpace(iccData: $0) } ?? p3
+        let little = CGBitmapInfo.byteOrder32Little.rawValue, half = CGBitmapInfo.byteOrder16Little.rawValue | CGBitmapInfo.floatComponents.rawValue
+        /// `owns` is false for a kind that cannot be drawn into: it stays the part it was.
+        let kinds: [(name: String, space: CGColorSpace, bits: Int, pixel: Int, info: UInt32, owns: Bool)] = [
+            ("sRGB", CGColorSpace(name: CGColorSpace.sRGB)!, 8, 32, CGImageAlphaInfo.premultipliedLast.rawValue, true),
+            ("Display P3, blue first", p3, 8, 32, CGImageAlphaInfo.premultipliedFirst.rawValue | little, true),
+            ("a display's own profile, blue first", display, 8, 32, CGImageAlphaInfo.premultipliedFirst.rawValue | little, true),
+            ("no alpha, blue first", display, 8, 32, CGImageAlphaInfo.noneSkipFirst.rawValue | little, true),
+            ("no alpha, red first", p3, 8, 32, CGImageAlphaInfo.noneSkipLast.rawValue, true),
+            ("16 bits", p3, 16, 64, CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue, true),
+            ("half floats brighter than white", wide, 16, 64, CGImageAlphaInfo.premultipliedLast.rawValue | half, true),
+            ("grey", CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!, 8, 8, CGImageAlphaInfo.none.rawValue, true),
+            ("alpha kept apart", p3, 8, 32, CGImageAlphaInfo.last.rawValue, false),
+            ("three bytes to a pixel", p3, 8, 24, CGImageAlphaInfo.none.rawValue, false),
+        ]
+        for kind in kinds {
+            let size = kind.pixel / 8, row = width * size + 40
+            var data = Data(count: row * height), seed: UInt32 = 77
+            func next() -> UInt32 { seed = seed &* 1_664_525 &+ 1_013_904_223; return seed >> 8 }
+            data.withUnsafeMutableBytes { bytes in
+                // Four values to a pixel, the last of them alpha in memory in every kind here that has it.
+                for at in stride(from: 0, to: bytes.count - 7, by: size == 8 ? 8 : 4) {
+                    if size != 8 {
+                        let alpha = at % 12 == 0 ? 255 : next() & 255
+                        for i in 0..<4 { bytes[at + i] = UInt8(i == 3 ? alpha : (next() & 255) * alpha / 255) }
+                    } else if kind.info & CGBitmapInfo.floatComponents.rawValue != 0 {
+                        for i in 0..<4 { bytes.storeBytes(of: i == 3 ? 1 : Float16(next() & 4095) / 1024, toByteOffset: at + i * 2, as: Float16.self) }
+                    } else {
+                        let alpha = next() & 65_535
+                        for i in 0..<4 { bytes.storeBytes(of: UInt16(i == 3 ? alpha : UInt32(UInt64(next() & 65_535) * UInt64(alpha) / 65_535)), toByteOffset: at + i * 2, as: UInt16.self) }
+                    }
+                }
+            }
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let screen = CGImage(width: width, height: height, bitsPerComponent: kind.bits, bitsPerPixel: kind.pixel, bytesPerRow: row, space: kind.space, bitmapInfo: CGBitmapInfo(rawValue: kind.info), provider: provider, decode: nil, shouldInterpolate: false, intent: .perceptual) else {
+                check(false, "a picture in \(kind.name) can be made")
+                continue
+            }
+            // In the middle, at each corner, along two edges, and a single pixel.
+            let areas = [(31, 17, 101, 53), (0, 0, 40, 30), (163, 0, 40, 30), (0, 67, 40, 30), (163, 67, 40, 30), (0, 9, 203, 1), (7, 0, 1, 97), (202, 96, 1, 1)]
+            var same = true, alike = true, own = true
+            for (x, y, w, h) in areas {
+                guard let part = Trim.crop(screen, to: CGRect(x: x, y: y, width: w, height: h), scale: 1), let cut = screen.cropping(to: CGRect(x: x, y: y, width: w, height: h)) else { same = false; continue }
+                if kind.owns {
+                    same = same && raw(part) == (y..<y + h).flatMap { data[$0 * row + x * size..<$0 * row + (x + w) * size] }
+                } else {
+                    same = same && part.bytes() == cut.bytes()
+                }
+                alike = alike && part.width == w && part.height == h && part.colorSpace == cut.colorSpace && part.bitmapInfo == cut.bitmapInfo && part.bitsPerComponent == cut.bitsPerComponent
+                    && part.bitsPerPixel == cut.bitsPerPixel && part.shouldInterpolate == cut.shouldInterpolate && part.renderingIntent == cut.renderingIntent
+                    && PictureFile.data(part, format: .png, scale: 2) == PictureFile.data(cut, format: .png, scale: 2)
+                own = own && (part.dataProvider?.data as Data?).map { $0.count <= part.bytesPerRow * h && $0.count < data.count } == true
+            }
+            check(same, "\(kind.name): an area is the very pixels under it, at every edge")
+            check(alike, "\(kind.name): and keeps the kind of picture it was, to the bytes of its file")
+            if kind.owns { check(own, "\(kind.name): and holds no more than itself") }
+            check(Trim.crop(screen, to: CGRect(x: 0, y: 0, width: width, height: height), scale: 1) === screen, "\(kind.name): an area that is the whole screen is the screen's picture")
+        }
+        // Brighter than its colour space says by itself: the light it was given stays with it.
+        if #available(macOS 15, *), let space = CGColorSpace(name: CGColorSpace.displayP3_PQ) {
+            var data = Data(count: 64 * 40 * 8)
+            data.withUnsafeMutableBytes { for i in 0..<64 * 40 * 4 { $0.storeBytes(of: i % 4 == 3 ? 1 : Float16(i % 997) / 997, toByteOffset: i * 2, as: Float16.self) } }
+            let bright = CGDataProvider(data: data as CFData).flatMap {
+                CGImage(headroom: 8, width: 64, height: 40, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: 512, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | half), provider: $0, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            }
+            let part = bright.flatMap { Trim.crop($0, to: CGRect(x: 0, y: 0, width: 32, height: 40), scale: 1) }
+            check(part?.contentHeadroom == 8 && part.map { raw($0) == (0..<40).flatMap { data[$0 * 512..<$0 * 512 + 256] } } == true, "an area of a picture brighter than white keeps its light and its pixels")
         }
     }
 
@@ -384,6 +470,86 @@ enum CoreSelfTest {
         window.orderFrontRegardless()
         check(window.screenNumber.map { LiveScreen.hidden().contains($0) } == true, "the window it is in is left out of the picture, as every window of the app's own is")
         window.orderOut(nil)
+    }
+
+    /// A screen whose pictures say when their memory is given back. Two displays side by side.
+    private final class CountedScreen: ScreenSource {
+        nonisolated(unsafe) static var held = 0
+        private(set) var made = 0
+
+        func screens() -> [ScreenInfo] {
+            (0..<2).map { ScreenInfo(id: UInt32($0 + 1), name: "Display \($0 + 1)", frame: CGRect(x: $0 * 400, y: 0, width: 400, height: 300), scale: 2) }
+        }
+        func windows() -> [WindowInfo] { [WindowInfo(id: 5, app: "Test", title: "", frame: CGRect(x: 40, y: 40, width: 100, height: 80))] }
+        func pointer() -> CGPoint { .zero }
+        func grab(_ screen: ScreenInfo) async throws -> CGImage { made += 1; return Self.picture(800, 600) }
+        func grab(_ window: WindowInfo) async throws -> CGImage { CoreSelfTest.plain(200, 160) }
+
+        static func picture(_ width: Int, _ height: Int) -> CGImage {
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: width * height * 4, alignment: 16)
+            for i in 0..<width * height * 4 { bytes.storeBytes(of: i % 4 == 3 ? 255 : UInt8(truncatingIfNeeded: i / 4 &* 31), toByteOffset: i, as: UInt8.self) }
+            held += 1
+            let provider = CGDataProvider(dataInfo: nil, data: bytes, size: width * height * 4) { _, data, _ in
+                UnsafeMutableRawPointer(mutating: data).deallocate()
+                DispatchQueue.main.async { CountedScreen.held -= 1 }
+            }!
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
+        }
+    }
+
+    /// When the choosing ends nothing holds a whole screen any more, whatever was chosen, while the capture
+    /// is held by the history, the clipboard, the corner and a pin.
+    private static func screenLetGo() async {
+        let usual = Screens.source, shots = Library.shared.shots.count
+        let counted = CountedScreen()
+        Screens.source = counted
+        defer { Screens.source = usual }
+        weak var overlay: OverlayView?
+        var held = 0
+        let area = await choose(.area) { view in
+            overlay = view
+            held = CountedScreen.held
+            view.pointerMoved(to: CGPoint(x: 60, y: 60))
+            view.begin(at: CGPoint(x: 60, y: 60))
+            view.drag(to: CGPoint(x: 160, y: 120))
+            CATransaction.flush()
+            view.release()
+        }
+        check(held == 2 && counted.made == 2, "both screens are held still while an area is chosen")
+        if let area { PinController.shared.pin(area.id) }
+        await until { CountedScreen.held == 0 && overlay == nil }
+        check(area != nil && area.map { Library.shared.picture($0.id)?.width == 200 } == true && PinController.shared.pins.count == 1, "the area is in the history and pinned")
+        check(overlay == nil && CountedScreen.held == 0, "and neither whole screen is held any more")
+        PinController.shared.closeAll()
+
+        // Several in a row, each held by the history.
+        var several: [Shot] = []
+        for step in 0..<4 {
+            let shot = await choose(.area) { view in
+                view.begin(at: CGPoint(x: 10 * step, y: 10))
+                view.drag(to: CGPoint(x: 10 * step + 50, y: 60))
+                view.release()
+            }
+            if let shot { several.append(shot) }
+        }
+        await until { CountedScreen.held == 0 }
+        check(several.count == 4 && CountedScreen.held == 0, "nor after four areas in a row")
+
+        // Given up, and turned into a window.
+        _ = await choose(.area) { $0.onPick(nil) }
+        await until { CountedScreen.held == 0 }
+        check(CountedScreen.held == 0, "nor after giving up")
+        let window = await choose(.window) { view in
+            view.pointerMoved(to: CGPoint(x: 60, y: 60))
+            view.release()
+        }
+        await until { CountedScreen.held == 0 }
+        check(window != nil && CountedScreen.held == 0, "nor after a window")
+
+        // The rest of the checks find the history as it was.
+        CardController.shared.dismiss()
+        for shot in Library.shared.shots.prefix(Library.shared.shots.count - shots) { Library.shared.remove(shot.id) }
+        Library.shared.selected = Library.shared.shots.first?.id
     }
 
     private static func history() {

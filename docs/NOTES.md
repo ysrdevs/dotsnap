@@ -43,7 +43,8 @@ whole even where something covers it, with see-through corners. The pointer is n
 - **Whole screen**: the screen the pointer is on, at once.
 - **Area and window**: every screen is taken first and shown still on an overlay (`OverlayController`), so
   what is chosen is what was there when the shortcut was pressed. An area is cut from that still picture
-  (`Trim.crop`), in whole pixels. A window is asked for again by itself once it is clicked.
+  (`Trim.crop`), in whole pixels, and gets pixels of its own (`Trim.owned`), so the picture of the whole
+  screen is let go when the choosing ends. A window is asked for again by itself once it is clicked.
 
 A picture's scale is what macOS hands over: a window 640 points wide that comes back 1280 pixels wide is at 2.
 The scale is kept with the capture and written into saved files as dots per inch (72 times the scale), so a
