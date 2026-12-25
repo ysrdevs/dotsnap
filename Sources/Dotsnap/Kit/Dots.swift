@@ -1,4 +1,5 @@
 import AppKit
+import IOSurface
 
 /// Pictures made of dots, drawn once into bitmaps and handed to layers.
 ///
@@ -7,15 +8,55 @@ import AppKit
 enum Dots {
     /// A bitmap of `size` points at `scale`, drawn by `body` with the origin at the top left.
     static func bitmap(size: CGSize, scale: CGFloat, _ body: (CGContext) -> Void) -> CGImage? {
-        let width = max(Int((size.width * scale).rounded(.up)), 1)
-        let height = max(Int((size.height * scale).rounded(.up)), 1)
+        let (width, height) = pixels(size, scale: scale)
+        guard let context = context(width: width, height: height, scale: scale) else { return nil }
+        body(context)
+        return context.makeImage()
+    }
+
+    /// As `bitmap`, to the byte, into memory the window server reads where it is. A `CGImage` handed to a layer
+    /// is copied and turned into the screen's colours on the main thread, all of it, each time. A surface that
+    /// says which colours it holds is only pointed at, and the graphics chip turns them.
+    ///
+    /// Made for one drawing, and never drawn into once it is returned: nobody has to know who still reads it.
+    /// Nil when there is none to be had.
+    static func surface(size: CGSize, scale: CGFloat, _ body: (CGContext) -> Void) -> IOSurface? {
+        let (width, height) = pixels(size, scale: scale)
+        guard let tag = CGColorSpace(name: CGColorSpace.sRGB)?.copyPropertyList(),
+              let surface = IOSurface(properties: [.width: width, .height: height, .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32RGBA])
+        else { return nil }
+        // Without its colours named, a surface is shown in the screen's own, which are others.
+        IOSurfaceSetValue(surface, kIOSurfaceColorSpace, tag)
+        guard surface.lock(options: [], seed: nil) == KERN_SUCCESS else { return nil }
+        defer { surface.unlock(options: [], seed: nil) }
+        memset(surface.baseAddress, 0, surface.bytesPerRow * height)
+        guard let context = context(width: width, height: height, scale: scale, memory: surface.baseAddress, bytesPerRow: surface.bytesPerRow) else { return nil }
+        body(context)
+        context.flush()
+        return surface
+    }
+
+    /// For checks: a copy of what a surface holds.
+    static func image(_ surface: IOSurface) -> CGImage? {
+        guard surface.lock(options: .readOnly, seed: nil) == KERN_SUCCESS else { return nil }
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        return context(width: surface.width, height: surface.height, scale: 1, memory: surface.baseAddress, bytesPerRow: surface.bytesPerRow)?.makeImage()
+    }
+
+    /// How many pixels a bitmap of `size` points at `scale` has.
+    static func pixels(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+        (max(Int((size.width * scale).rounded(.up)), 1), max(Int((size.height * scale).rounded(.up)), 1))
+    }
+
+    /// What every bitmap is drawn in: sRGB, counted in points from the top left. In memory of its own, or in
+    /// `memory` with rows of `bytesPerRow`.
+    static func context(width: Int, height: Int, scale: CGFloat, memory: UnsafeMutableRawPointer? = nil, bytesPerRow: Int = 0) -> CGContext? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let context = CGContext(data: memory, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: scale, y: -scale)
-        body(context)
-        return context.makeImage()
+        return context
     }
 
     /// One dot of a grid: a disc where there are pixels enough for one, a square pixel where there are not.
