@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Updates.start()
         // The first time, the window says what macOS will ask about and why. Nothing is asked until a button is pressed.
         if !atLogin { MainWindow.shared.show(Self.firstPane) }
+        // So that the answer is there when Settings or the menu is opened.
+        LoginItem.look()
     }
 
     /// Joins the parts: what a shortcut does, what happens to a new capture, and which of the app's own
@@ -41,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
             // With the window open the capture is already in front of the user.
             if Preferences.shared.showsCard, !MainWindow.shared.isOpen { CardController.shared.show(shot, on: screen) }
+        }
+        NotificationCenter.default.addObserver(forName: LoginItem.changed, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { AppMenu.showLogin() }
         }
         // Pinned pictures are there to be seen, so they stay in. Everything else of the app's own stays out.
         LiveScreen.hidden = { own(NSApp.windows, leavingIn: PinController.shared.windowNumbers) }

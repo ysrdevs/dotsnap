@@ -95,6 +95,7 @@ enum CoreSelfTest {
         await closer()
         pins()
         await card()
+        await openAtLogin()
         windowAndSettings()
         welcome()
         await about()
@@ -1235,6 +1236,127 @@ enum CoreSelfTest {
         check(!main.isOpen, "the window closes")
     }
 
+    /// Open at Login, with a made-up macOS that answers late and changes its mind.
+    private static func openAtLogin() async {
+        let real = LoginItem.ask, mac = MadeUpLoginList()
+        LoginItem.ask = { mac.answer() }
+        defer { LoginItem.ask = real }
+        let main = MainWindow.shared, pane = main.root.settings, login = pane.login
+        let menu = NSMenu()
+        func line() -> NSMenuItem? { menu.items.first { $0.title.hasPrefix("Open at Login") } }
+        /// Waits until nothing is being asked any more.
+        func quiet() async {
+            var last = -1
+            while last != mac.asked || mac.running > 0 { last = mac.asked; await wait(0.03) }
+        }
+        func comeForward() { NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil) }
+
+        // Before the first answer.
+        check(LoginItem.state == nil, "until macOS was asked, nobody claims to know whether the app opens at login")
+        mac.hold()
+        mac.says = .on
+        main.show(.settings)
+        StatusItemController.shared.menuNeedsUpdate(menu)
+        check(!login.isEnabled && line()?.isEnabled == false && line()?.state == .off, "with no answer yet, the switch and the line in the menu are grey")
+        login.press()
+        (line() as? ActionItem)?.fire()
+        check(LoginItem.requests == 0 && mac.waitedFor == 0, "and a click on either does nothing")
+        for _ in 0..<50 { pane.refresh() }
+        await until { mac.asked == 1 }
+        await wait(0.05)
+        check(mac.asked == 1, "however often Settings is drawn anew meanwhile, macOS is asked one question at a time")
+        mac.letGo()
+        let known = await until { LoginItem.state == .on }
+        await quiet()
+        check(known && login.isEnabled && login.isOn && line()?.isEnabled == true && line()?.state == .on, "the answer lights both, also in the menu that is already filled")
+        check(mac.asked == 2, "and all that was asked meanwhile is one more question, with no end of them after it (\(mac.asked))")
+        check(mac.waitedFor == 0, "the window never waited for macOS")
+
+        // Changed in System Settings while the app runs.
+        mac.says = .off
+        comeForward()
+        await until { !login.isOn }
+        await quiet()
+        check(!login.isOn && line()?.state == .off && mac.asked == 3, "changed in System Settings, the switch is right again once the app comes forward")
+        mac.says = .needsApproval
+        StatusItemController.shared.menuNeedsUpdate(menu)
+        let shown = line()
+        check(shown?.state == .off, "the menu opens at once, with what macOS said last")
+        // An open menu keeps the app in a loop of its own, where only some things still run.
+        await withCheckedContinuation { done in
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    let end = Date(timeIntervalSinceNow: 2)
+                    while LoginItem.state != .needsApproval, Date() < end { RunLoop.main.run(mode: .eventTracking, before: Date(timeIntervalSinceNow: 0.01)) }
+                }
+                done.resume()
+            }
+        }
+        check(shown === line() && shown?.state == .on && shown?.title == "Open at Login (allow it in System Settings)", "and corrects its line while it is open")
+        await quiet()
+
+        // Clicks.
+        login.press()
+        check(LoginItem.settingsOpened == 1 && LoginItem.requests == 0 && login.isOn, "waiting to be allowed, a click leads to System Settings and changes nothing")
+        for (now, on) in [(LoginItem.State.on, true), (.off, false), (.on, true)] {
+            mac.says = now
+            login.press()
+            check(LoginItem.requests == 0 && LoginItem.settingsOpened == 1 && login.isOn == on, "clicked when macOS says something else than was shown, the switch only shows it (\(now))")
+        }
+        mac.says = .off
+        (line() as? ActionItem)?.fire()
+        check(LoginItem.requests == 0 && line()?.state == .off, "and so does the line in the menu")
+        mac.saysNext = [.off, .on]
+        login.press()
+        check(LoginItem.wishes == [true] && login.isOn && line()?.state == .on, "a click on what is true asks for the other, and shows what came of it")
+        mac.saysNext = [.on, .needsApproval]
+        (line() as? ActionItem)?.fire()
+        check(LoginItem.wishes == [true, false] && LoginItem.state == .needsApproval && pane.login.isOn, "the menu's line does the same")
+
+        // An answer that is overtaken by a click.
+        mac.says = .off
+        LoginItem.look()
+        await until { LoginItem.state == .off }
+        await quiet()
+        mac.hold()
+        let before = mac.asked
+        LoginItem.look()
+        await until { mac.asked == before + 1 }
+        mac.saysNext = [.off, .on]
+        mac.says = .on
+        login.press()
+        var changes = 0
+        let watch = NotificationCenter.default.addObserver(forName: LoginItem.changed, object: nil, queue: .main) { _ in MainActor.assumeIsolated { changes += 1 } }
+        mac.letGo()
+        await quiet()
+        check(LoginItem.wishes == [true, false, true] && LoginItem.state == .on && login.isOn && changes == 0, "an answer from before a click never undoes what the click showed")
+        NotificationCenter.default.removeObserver(watch)
+
+        // The switch corrects itself between the button going down and coming up.
+        func mouse(_ type: NSEvent.EventType) {
+            let at = login.convert(CGPoint(x: 10, y: 10), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+            if type == .leftMouseDown { login.mouseDown(with: event) } else { login.mouseUp(with: event) }
+        }
+        main.root.layoutSubtreeIfNeeded()
+        mouse(.leftMouseDown)
+        mac.says = .off
+        comeForward()
+        await until { !login.isOn }
+        await quiet()
+        mouse(.leftMouseUp)
+        check(LoginItem.requests == 3 && !login.isOn, "a click that began before the switch corrected itself is let go")
+        mac.says = .needsApproval
+        mouse(.leftMouseDown)
+        mouse(.leftMouseUp)
+        check(LoginItem.settingsOpened == 2 && LoginItem.requests == 3, "and the next one counts")
+        // As on a Mac where it was never switched on, for the checks that follow.
+        mac.says = .off
+        LoginItem.look()
+        await until { LoginItem.state == .off }
+        main.root.show(.capture)
+    }
+
     /// The page a new user sees first, and the same permissions in Settings.
     private static func welcome() {
         let main = MainWindow.shared
@@ -1440,12 +1562,54 @@ enum CoreSelfTest {
     private static func nothingAsked() {
         check(Permission.requests == 2, "macOS was asked about the screen only by its two buttons, which in a scratch home ask nothing")
         check(FolderAccess.requests == 1, "and about a folder only by its button, which in a scratch home asks nothing either")
-        check(LoginItem.requests == 0, "the login items were never touched")
+        check(LoginItem.requests == 3, "the login items were asked to change only by three clicks, which in a scratch home change nothing")
         check(Hotkeys.held == 0, "no key was taken from the Mac")
         check(Clipboard.board.name != NSPasteboard.general.name, "the Mac's clipboard was never written")
         check(NSApp.windows.filter(\.isVisible).allSatisfy { $0.frame.origin.x < -10_000 }, "no window is on a screen")
         check((Screens.source as? MadeUpScreen) != nil, "every picture came from the made-up screen")
         check(StatusItemController.shared.item == nil, "nothing was put in the menu bar")
+    }
+}
+
+/// A made-up list of login items. In the background it can be made to answer late, with what was true when it
+/// was asked; whoever waits for it on the main thread is answered at once, and counted.
+private final class MadeUpLoginList: @unchecked Sendable {
+    private let lock = NSCondition()
+    private var held = false
+    private var counts = (asked: 0, running: 0, waitedFor: 0)
+    private var now = LoginItem.State.off
+    private var next: [LoginItem.State] = []
+
+    var asked: Int { lock.withLock { counts.asked } }
+    var running: Int { lock.withLock { counts.running } }
+    var waitedFor: Int { lock.withLock { counts.waitedFor } }
+    var says: LoginItem.State {
+        get { lock.withLock { now } }
+        set { lock.withLock { now = newValue } }
+    }
+    /// The next answers to whoever waits, one by one. The last one stays true.
+    var saysNext: [LoginItem.State] {
+        get { lock.withLock { next } }
+        set { lock.withLock { next = newValue } }
+    }
+
+    func hold() { lock.withLock { held = true } }
+    func letGo() { lock.withLock { held = false; lock.broadcast() } }
+
+    func answer() -> LoginItem.State {
+        lock.withLock {
+            if Thread.isMainThread {
+                counts.waitedFor += 1
+                if !next.isEmpty { now = next.removeFirst() }
+                return now
+            }
+            let answer = now
+            counts.asked += 1
+            counts.running += 1
+            while held { lock.wait() }
+            counts.running -= 1
+            return answer
+        }
     }
 }
 
