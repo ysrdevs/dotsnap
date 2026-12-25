@@ -164,8 +164,11 @@ enum Render {
             let width = pick(widths, mark.weight) * scale
             context.setLineWidth(width * 0.3)
             context.setLineJoin(.round)
-            // Filled and outlined as one shape, so the outline's shadow does not fall on the filling.
-            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            // Filled and outlined as one shape, so the outline's shadow does not fall on the filling. The shape
+            // is worked out in its own rectangle: without one it takes a bitmap as big as the whole picture.
+            // The outline ends on the very edge of `bounds`, so there is a point to spare; the shadow is laid
+            // down with the finished shape and may fall outside.
+            context.beginTransparencyLayer(in: bounds(mark, scale: scale).insetBy(dx: -scale, dy: -scale), auxiliaryInfo: nil)
             context.addPath(arrow(from: mark.a, to: mark.b, width: width))
             context.drawPath(using: .fillStroke)
             context.endTransparencyLayer()
