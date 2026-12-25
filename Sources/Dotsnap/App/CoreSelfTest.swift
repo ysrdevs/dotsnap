@@ -1352,13 +1352,14 @@ enum CoreSelfTest {
             let wanted = right(shot, pictures[shot.id]!)
             let there = FileManager.default.fileExists(atPath: smallFile(shot.id).path)
             let shown = sidebar.rows.first { $0.id == shot.id }?.picture
-            if !there || shown?.bytes() != wanted || dragged(shot.id)?.bytes() != wanted || library.thumb(shot.id)?.bytes() != wanted { stale += 1 }
+            if !there || (shown != nil && shown?.bytes() != wanted) || dragged(shot.id)?.bytes() != wanted || library.thumb(shot.id)?.bytes() != wanted { stale += 1 }
             library.flush()
         }
         check(stale == 0, "with a slow disk neither the list nor a drag shows what was just hidden")
         library.clear()
         await jumble(scene)
         await watched(scene)
+        await missing(scene)
         library.clear()
         library.add(plain(200, 100), mode: .area, source: "Test", scale: 2)
         main.show(.capture)
@@ -1450,6 +1451,7 @@ enum CoreSelfTest {
         check(wrong == 0 && seen > 500 && drags > 0, "six hundred changes in no order (\(named)): no small picture shows a capture as it was before (\(seen) looked at, \(wells) without, \(drags) dragged, \(wrong) wrong)")
         library.flush()
         sidebar.refresh()
+        await until { sidebar.rows.allSatisfy { $0.picture != nil } }
         check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == wanted(shot) }, "at rest every row has its picture, as the capture is now")
         library.flush()
         check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == wanted($0) }, "and so has its file")
@@ -1516,6 +1518,81 @@ enum CoreSelfTest {
             return seen == nil || seen?.bytes() != wanted[marks]
         }.count
         check(pairs.all.count > 100 && wrong == 0, "nor is there one between two steps of the writing (\(pairs.looks) looks, \(pairs.all.count) states, \(wrong) wrong)")
+        library.clear()
+    }
+
+    /// What notifications bring, in their order.
+    private final class Order: @unchecked Sendable { var ids: [String] = [] }
+
+    /// The app opened on captures that have no small copies: they are made in the background, and changes come
+    /// in between.
+    private static func missing(_ scene: (Int, CGSize) -> CGImage) async {
+        let library = Library.shared
+        let sidebar = MainWindow.shared.root.sidebar
+        let picture = scene(5, CGSize(width: 1600, height: 1000))
+        let png = PictureFile.data(picture, format: .png, scale: 1)!
+        /// Lays out what an earlier run left, without small files, and has it read as at a launch.
+        func open(_ count: Int) -> [Shot] {
+            library.clear()
+            library.flush()
+            let shots = (0..<count).map { index in
+                Shot(mode: .screen, source: "", width: picture.width, height: picture.height, marks: [Mark(kind: .line, a: CGPoint(x: 0, y: index * 30), b: CGPoint(x: 1600, y: 500), weight: 40)])
+            }
+            for shot in shots { try? png.write(to: library.folder.appendingPathComponent("\(shot.id).png")) }
+            try? JSONEncoder().encode(shots).write(to: library.folder.appendingPathComponent("captures.json"))
+            library.load()
+            return shots
+        }
+        func rowsRight() -> Bool {
+            library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == right(shot, picture) }
+        }
+
+        let order = Order()
+        let watch = NotificationCenter.default.addObserver(forName: Library.thumbMade, object: nil, queue: nil) { note in
+            if let id = note.object as? String { order.ids.append(id) }
+        }
+        let shots = open(30)
+        MainWindow.shared.root.layoutSubtreeIfNeeded()
+        check(sidebar.rows.map(\.id) == shots.map(\.id) && sidebar.rows.contains { $0.picture == nil } && order.ids.isEmpty, "a list without small pictures is there at once: a row shows its plain well until its own is made")
+        if let scroll = sidebar.rows.first?.enclosingScrollView {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: 12 * (Sidebar.rowHeight + 2)))
+            let seen = Set(sidebar.rows.filter { $0.frame.intersects(scroll.documentVisibleRect) && $0.picture == nil }.map(\.id))
+            await until { sidebar.rows.allSatisfy { $0.picture != nil } }
+            // One was begun before the list was moved.
+            check(!seen.isEmpty && seen.count < 20 && Set(order.ids.prefix(seen.count + 1)).isSuperset(of: seen), "the rows in view get theirs first, wherever the list stands")
+            scroll.contentView.scroll(to: .zero)
+        }
+        NotificationCenter.default.removeObserver(watch)
+        library.flush()
+        check(rowsRight() && library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == right($0, picture) }, "and all are the same, pixel for pixel, as those made on the spot, in the list and in their files")
+
+        // Hides, undos and deletes at any moment while they are being made.
+        var wrong = 0, seen = 0, dropped = 0, left = 0
+        for round in 0..<25 {
+            let shots = open(5)
+            for step in 0..<12 {
+                let old = shots[(step * 7 + round) % 5]
+                if step == 9 { library.remove(old.id) }
+                guard var shot = library.shot(old.id) else { continue }
+                // Every third change goes back to what the capture was when its copy was begun.
+                shot.marks = step % 3 == 2 ? old.marks : [Mark(kind: .hide, a: CGPoint(x: step * 90, y: 100), b: CGPoint(x: 1500, y: 900))]
+                if sidebar.rows.first(where: { $0.id == old.id })?.picture == nil { dropped += 1 }
+                library.update(shot)
+                for shot in library.shots {
+                    guard let shown = sidebar.rows.first(where: { $0.id == shot.id })?.picture else { continue }
+                    seen += 1
+                    if shown.bytes() != right(shot, picture) { wrong += 1 }
+                }
+                try? await Task.sleep(for: .milliseconds((step * 5 + round * 3) % 14))
+            }
+            await until { sidebar.rows.allSatisfy { $0.picture != nil } }
+            library.flush()
+            if !rowsRight() || !library.shots.allSatisfy({ PictureFile.read(smallFile($0.id))?.bytes() == right($0, picture) }) { wrong += 1 }
+            let small = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".small.png") }
+            left += small.count - library.shots.count
+        }
+        check(wrong == 0 && seen > 100 && dropped > 10, "a capture changed while its small picture is being made never gets the old one (\(seen) looked at, \(dropped) changed before theirs was there, \(wrong) wrong)")
+        check(left == 0, "and a deleted one leaves none behind")
         library.clear()
     }
 

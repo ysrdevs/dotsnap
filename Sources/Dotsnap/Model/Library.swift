@@ -8,6 +8,8 @@ import AppKit
 final class Library {
     static let shared = Library()
     static let changed = Notification.Name("DotsnapLibraryChanged")
+    /// A small copy the list was waiting for is there. The object is its capture's id.
+    static let thumbMade = Notification.Name("DotsnapThumbMade")
 
     private(set) var shots: [Shot] = []
     /// The capture the window shows.
@@ -21,6 +23,11 @@ final class Library {
     /// Captures marked or cropped in this run: the file of their small copy may still be the one from before.
     private var changed: Set<String> = []
     private var veils: [String: Veil] = [:]
+    /// Captures whose small copy the list waits for, the first wanted first, and whether one is being made.
+    /// One at a time: each needs room for a whole screen while it is made.
+    private var wanted: [String] = []
+    private var making = false
+    private let maker = DispatchQueue(label: "com.ysr.dotsnap.thumbs", qos: .userInitiated)
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
 
@@ -121,20 +128,62 @@ final class Library {
         return Render.image(shot, picture: picture, veil: veil(id))
     }
 
-    /// A small copy for the list, with the marks on it.
+    /// A small copy with the marks on it, made on the spot if there is none.
     func thumb(_ id: String) -> CGImage? {
-        if let made = thumbs[id] { return made }
-        if !changed.contains(id), let read = PictureFile.read(thumbFile(id)) {
-            thumbs[id] = read
-            return read
-        }
+        if let there = thumbThere(id) { return there }
         guard let shot = shot(id), let picture = picture(id), let made = Render.thumb(shot, picture: picture, veil: veil(id)) else { return nil }
+        keep(thumb: made, for: id)
+        return made
+    }
+
+    /// The same for the list, which does not wait for a whole picture to be read from its file: nil means that
+    /// the small copy has to be asked for with `makeThumbs`.
+    func thumbAtOnce(_ id: String) -> CGImage? {
+        pictures[id] != nil ? thumb(id) : thumbThere(id)
+    }
+
+    private func thumbThere(_ id: String) -> CGImage? {
+        if let made = thumbs[id] { return made }
+        guard !changed.contains(id), let read = PictureFile.read(thumbFile(id)) else { return nil }
+        thumbs[id] = read
+        return read
+    }
+
+    private func keep(thumb made: CGImage, for id: String) {
         thumbs[id] = made
         let file = thumbFile(id)
         writer.async {
             if let data = PictureFile.data(made, format: .png, scale: 1) { try? data.write(to: file, options: .atomic) }
         }
-        return made
+    }
+
+    /// Has missing small copies made in the background, in this order, in place of what was asked for before.
+    func makeThumbs(_ ids: [String]) {
+        wanted = ids
+        makeNext()
+    }
+
+    private func makeNext() {
+        guard !making, !wanted.isEmpty else { return }
+        let id = wanted.removeFirst()
+        guard thumbs[id] == nil, let shot = shot(id) else { return makeNext() }
+        making = true
+        let file = pictureFile(id)
+        maker.async {
+            let made = autoreleasepool { PictureFile.read(file).flatMap { Render.thumb(shot, picture: $0) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { Library.shared.takeIn(made, of: shot) } }
+        }
+    }
+
+    /// Takes in a small copy made in the background, if the capture still is what the copy was made of. If its
+    /// marks were changed meanwhile the copy is dropped, and the list has asked for another by then.
+    private func takeIn(_ made: CGImage?, of shot: Shot) {
+        making = false
+        if let made, thumbs[shot.id] == nil, self.shot(shot.id) == shot {
+            keep(thumb: made, for: shot.id)
+            NotificationCenter.default.post(name: Self.thumbMade, object: shot.id)
+        }
+        makeNext()
     }
 
     /// Keeps a capture's marks and cropping after a change.

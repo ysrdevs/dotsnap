@@ -86,6 +86,10 @@ A small copy never shows a capture as it was before a change: after one it is ma
 now, and its old file, which a busy disk may still hold for a moment, is not read again in that run. The old file
 is taken away before the new marks are written, and a new one is written after them.
 
+Where the list finds no small copy, and the capture's picture is not in memory either, the row shows a plain well
+and the copy is made in the background (`makeThumbs`), one at a time and those in view first. It is used only if
+the capture is still, mark for mark, what the copy was made of.
+
 ## Drawing
 
 `Render` is the one place marks are drawn. The canvas, the clipboard, a saved file, a pinned picture and the

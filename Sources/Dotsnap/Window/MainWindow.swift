@@ -15,7 +15,7 @@ final class Sidebar: FlippedView {
         var onClick: (() -> Void)?
         var onMenu: ((NSEvent) -> Void)?
         var onDrag: ((NSEvent) -> Void)?
-        /// The small picture.
+        /// The small picture. Without one the row shows a plain well.
         var picture: CGImage? {
             didSet { if picture !== oldValue { withoutAnimation { thumb.contents = picture } } }
         }
@@ -108,6 +108,18 @@ final class Sidebar: FlippedView {
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        NotificationCenter.default.addObserver(forName: Library.thumbMade, object: nil, queue: .main) { [weak self] note in
+            let id = note.object as? String
+            MainActor.assumeIsolated {
+                guard let row = self?.rows.first(where: { $0.id == id }) else { return }
+                row.picture = Library.shared.thumbAtOnce(row.id)
+            }
+        }
+        // Scrolled to other rows, theirs come first.
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.askForMissing() }
+        }
         refresh()
     }
 
@@ -135,8 +147,9 @@ final class Sidebar: FlippedView {
                 row.facts.stringValue = facts
                 row.setAccessibilityLabel("\(shot.title), \(facts)")
             }
-            row.picture = library.thumb(shot.id)
+            row.picture = library.thumbAtOnce(shot.id)
         }
+        askForMissing()
         none.isHidden = !rows.isEmpty
         needsLayout = true
     }
@@ -158,6 +171,19 @@ final class Sidebar: FlippedView {
         return row
     }
 
+    /// Asks for the small pictures that are not there yet, those of the rows in view first.
+    private func askForMissing() {
+        let missing = rows.indices.filter { rows[$0].picture == nil }
+        guard !missing.isEmpty else { return }
+        let seen = scroll.documentVisibleRect
+        let inView = missing.filter { Self.place($0, width: bounds.width).intersects(seen) }
+        Library.shared.makeThumbs((inView + missing.filter { !inView.contains($0) }).map { rows[$0].id })
+    }
+
+    private static func place(_ index: Int, width: CGFloat) -> CGRect {
+        CGRect(x: 8, y: CGFloat(index) * (rowHeight + 2), width: width - 16, height: rowHeight)
+    }
+
     override func layout() {
         super.layout()
         heading.frame = CGRect(x: 20, y: Self.top, width: bounds.width - 40, height: 13)
@@ -167,7 +193,7 @@ final class Sidebar: FlippedView {
         settings.frame = CGRect(x: bounds.width - 12 - 24, y: bounds.height - 14 - 24, width: 24, height: 24)
         scroll.frame = CGRect(x: 0, y: Self.top + 22, width: bounds.width, height: max(new.frame.minY - 12 - Self.top - 22, 0))
         for (index, row) in rows.enumerated() {
-            row.frame = CGRect(x: 8, y: CGFloat(index) * (Self.rowHeight + 2), width: bounds.width - 16, height: Self.rowHeight)
+            row.frame = Self.place(index, width: bounds.width)
         }
         list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(rows.count) * (Self.rowHeight + 2), scroll.frame.height))
     }
