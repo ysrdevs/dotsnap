@@ -38,6 +38,13 @@ at every capture on a Mac where it did. A
 window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
 whole even where something covers it, with see-through corners. The pointer is never in a picture.
 
+ScreenCaptureKit wants its list of what is on the screen for every picture, and takes a moment to make it. The
+pictures of one capture share it (`ScreenList`): it is asked for with the first screen, serves the others, and
+serves the window that is clicked in the end. A kept list is used only while nothing the picture depends on has
+changed: the screens are the same, no window of the app's own has opened that would have to be left out, and
+the clicked window is where it was and as large. Otherwise, or when the picture cannot be taken from it, the
+list is asked for again. The screens are still taken one after the other.
+
 `Capturer.capture` is one capture from start to finish:
 
 - **Whole screen**: the screen the pointer is on, at once.
@@ -59,13 +66,6 @@ early only when the window server's list of windows showed this menu, open or fa
 of the app's for three looks in a row, a frame apart, with nothing being chosen from any more (`MenuWait`). In
 every other case, such as a menu that never was in the list, it waits 0.35 seconds. Menus of other apps are not
 waited for and stay in.
-
-ScreenCaptureKit wants its list of what is on the screen for every picture, and takes a moment to make it. The
-pictures of one capture share it (`ScreenList`): it is asked for with the first screen, serves the others, and
-serves the window that is clicked in the end. A kept list is used only while nothing the picture depends on has
-changed: the screens are the same, no window of the app's own has opened that would have to be left out, and
-the clicked window is where it was and as large. Otherwise, or when the picture cannot be taken from it, the
-list is asked for again. The screens are still taken one after the other.
 
 ## Choosing
 

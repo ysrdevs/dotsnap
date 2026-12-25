@@ -89,8 +89,8 @@ enum CoreSelfTest {
         await captures()
         await captureButton()
         await menuGone()
-        await oneList()
         history()
+        await oneList()
         marks()
         files()
         editorModel()
@@ -463,6 +463,53 @@ enum CoreSelfTest {
         window.orderOut(nil)
     }
 
+    private static func history() {
+        let library = Library.shared
+        let before = library.shots
+        check(before.count >= 8 && before.first?.mode == .screen, "the history has every capture, the newest first")
+        // Marks are kept with a capture and read back.
+        if var shot = before.last {
+            shot.marks = [Mark(kind: .box, a: CGPoint(x: 10, y: 10), b: CGPoint(x: 90, y: 60), ink: .blue, weight: 3)]
+            shot.crop = CGRect(x: 0, y: 0, width: 100, height: 100)
+            library.update(shot)
+        }
+        library.flush()
+        let wanted = library.shots
+        library.load()
+        check(library.shots == wanted && library.shots.last?.marks.first?.ink == .blue && library.shots.last?.crop != nil, "captures, their marks and their cropping are read back as they were kept")
+        check(library.thumb(wanted[0].id).map { max($0.width, $0.height) == 320 } == true, "a small copy for the list is 320 pixels at most")
+        check(Sidebar.facts(for: wanted[0]).hasPrefix("Today "), "a capture from today says so")
+        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
+        check(ShotWords.when(noon.addingTimeInterval(-86_400), now: noon).hasPrefix("Yesterday 12:00"), "one from the day before says yesterday")
+        check(!ShotWords.when(noon.addingTimeInterval(-86_400 * 9), now: noon).contains("day"), "an older one gives its date")
+
+        // Taking one out chooses its neighbour; the files go with it.
+        let second = wanted[1].id
+        library.selected = second
+        library.remove(second)
+        library.flush()
+        check(library.shot(second) == nil && library.selected == wanted[2].id, "a deleted capture is gone and the next one is chosen")
+        check(!FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(second).png").path), "and so is its file")
+
+        // The limit.
+        Preferences.shared.historyLimit = 20
+        let small = plain(40, 30)
+        for index in 0..<24 { library.add(small, mode: .area, source: "Test", scale: 2, date: Date().addingTimeInterval(Double(index))) }
+        library.flush()
+        check(library.shots.count == 20, "the history keeps as many captures as it is told to")
+        let pictures = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") && !$0.hasSuffix(".small.png") }
+        check(pictures.count == 20, "and no files of the ones it let go")
+        check(library.bytes > 0, "it knows how much room they take")
+        Preferences.shared.historyLimit = 50
+
+        library.clear()
+        library.flush()
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") }
+        check(library.shots.isEmpty && library.selected == nil && left.isEmpty, "clearing the history leaves nothing behind")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
+        check(files.count == 1, "but a file that was saved stays where it is")
+    }
+
     /// The pictures of one capture share the list of what is on the screen, for as long as it is right.
     private static func oneList() async {
         guard let source else { return }
@@ -556,53 +603,6 @@ enum CoreSelfTest {
         for shot in Library.shared.shots where !history.contains(shot.id) { Library.shared.remove(shot.id) }
         check(Set(Library.shared.shots.map(\.id)) == history, "the history is as it was for the rest of the checks")
         CardController.shared.dismiss()
-    }
-
-    private static func history() {
-        let library = Library.shared
-        let before = library.shots
-        check(before.count >= 8 && before.first?.mode == .screen, "the history has every capture, the newest first")
-        // Marks are kept with a capture and read back.
-        if var shot = before.last {
-            shot.marks = [Mark(kind: .box, a: CGPoint(x: 10, y: 10), b: CGPoint(x: 90, y: 60), ink: .blue, weight: 3)]
-            shot.crop = CGRect(x: 0, y: 0, width: 100, height: 100)
-            library.update(shot)
-        }
-        library.flush()
-        let wanted = library.shots
-        library.load()
-        check(library.shots == wanted && library.shots.last?.marks.first?.ink == .blue && library.shots.last?.crop != nil, "captures, their marks and their cropping are read back as they were kept")
-        check(library.thumb(wanted[0].id).map { max($0.width, $0.height) == 320 } == true, "a small copy for the list is 320 pixels at most")
-        check(Sidebar.facts(for: wanted[0]).hasPrefix("Today "), "a capture from today says so")
-        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
-        check(ShotWords.when(noon.addingTimeInterval(-86_400), now: noon).hasPrefix("Yesterday 12:00"), "one from the day before says yesterday")
-        check(!ShotWords.when(noon.addingTimeInterval(-86_400 * 9), now: noon).contains("day"), "an older one gives its date")
-
-        // Taking one out chooses its neighbour; the files go with it.
-        let second = wanted[1].id
-        library.selected = second
-        library.remove(second)
-        library.flush()
-        check(library.shot(second) == nil && library.selected == wanted[2].id, "a deleted capture is gone and the next one is chosen")
-        check(!FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(second).png").path), "and so is its file")
-
-        // The limit.
-        Preferences.shared.historyLimit = 20
-        let small = plain(40, 30)
-        for index in 0..<24 { library.add(small, mode: .area, source: "Test", scale: 2, date: Date().addingTimeInterval(Double(index))) }
-        library.flush()
-        check(library.shots.count == 20, "the history keeps as many captures as it is told to")
-        let pictures = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") && !$0.hasSuffix(".small.png") }
-        check(pictures.count == 20, "and no files of the ones it let go")
-        check(library.bytes > 0, "it knows how much room they take")
-        Preferences.shared.historyLimit = 50
-
-        library.clear()
-        library.flush()
-        let left = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") }
-        check(library.shots.isEmpty && library.selected == nil && left.isEmpty, "clearing the history leaves nothing behind")
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
-        check(files.count == 1, "but a file that was saved stays where it is")
     }
 
     // MARK: Drawing
