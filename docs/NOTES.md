@@ -82,6 +82,25 @@ capture can be opened later and its marks moved or taken off: nothing is ever dr
 The crop is kept the same way, as a rectangle. The history holds the last 20, 50 or 100; older ones are
 deleted with their files. Files the user saved elsewhere are theirs and are never touched.
 
+### While nobody looks
+
+The last four captures are held as macOS handed them over, all their pixels in memory: 59 MB each for a 5K screen.
+Ten seconds after the last capture was written or the window closed (`Rest`), with the window still closed, no
+capture in the corner and none being chosen, the same picture read back from its file takes the place of each. Such
+a picture weighs next to nothing: ImageIO unpacks it when it is drawn, and keeps the pixels in memory that macOS
+may take back whenever it is short. Every capture from an earlier run has always been held like that.
+
+There is one rule: a picture is let go of only after its file was read back and is the same to the last pixel
+(`isSame`). So one that is not written yet, could not be written, or whose file is gone or damaged is held as
+before. Reading and comparing is done away from the main thread, and if the window opened or the capture was
+deleted meanwhile nothing comes of it. No file is written, changed or removed for any of this.
+
+The open capture's `Editor` and `CanvasView` stay, with the marks, the way back, the tool, a half-made crop and the
+place looked at. Only the picture in them is swapped, and the halves go. What is on show is kept as it was drawn, so
+the window opens with it at once, and there is no other picture to be seen first. A window that never was open draws
+it when things go quiet. As the window opens the pictures are unpacked in the background and the halves made again
+(`Rest.over`). Whatever needs the whole picture sooner than that, such as a closer look, unpacks it on the spot.
+
 ## Drawing
 
 `Render` is the one place marks are drawn. The canvas, the clipboard, a saved file, a pinned picture and the
@@ -198,8 +217,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
-what happens without permission, how long
-drawing takes, and at the end that nothing was asked of macOS.
+what is let go while nobody looks, what happens without permission, how long drawing takes, and at the end that
+nothing was asked of macOS.
 
 `update` covers versions, GitHub's answer, the notes, the update window's states, and an install on a copy in a
 scratch folder; with `DOTSNAP_UPDATE_TEST_IMAGE=<a released .dmg>` it also installs that image under the real

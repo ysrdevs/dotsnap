@@ -279,6 +279,8 @@ final class StudioWindow: NSWindow {
 @MainActor
 final class MainWindow: NSObject, NSWindowDelegate {
     static let shared = MainWindow()
+    /// The window if there is one: asking for `shared` makes it.
+    private(set) static var made: MainWindow?
 
     let window: StudioWindow
     let root = RootView()
@@ -298,6 +300,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     override init() {
         window = StudioWindow(contentRect: CGRect(origin: .zero, size: Self.size), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
         super.init()
+        Self.made = self
         window.title = App.name
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -322,6 +325,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     var isOpen: Bool { window.isVisible }
 
     func show(_ pane: RootView.Pane? = nil) {
+        if !window.isVisible { Rest.over() }
         if let pane { root.show(pane) }
         root.sidebar.refresh()
         root.refresh()
@@ -347,8 +351,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
         window.close()
     }
 
+    /// Nobody has looked for a while. The window is left holding the chosen capture and no other, or none, and
+    /// that one drawn, so that it opens with it even if it never was open before.
+    func rest() {
+        let library = Library.shared, chosen = library.shot(library.selected)
+        if root.editor.editor?.shot.id != chosen?.id { root.editor.show(chosen) }
+        if root.pane == .capture { root.layoutSubtreeIfNeeded() }
+        root.editor.canvas.rest()
+    }
+
     func windowWillClose(_ notification: Notification) {
         root.editor.canvas.endTyping(keep: true)
+        Rest.soon()
         guard !Self.offScreen else { return }
         NSApp.setActivationPolicy(.accessory)
     }

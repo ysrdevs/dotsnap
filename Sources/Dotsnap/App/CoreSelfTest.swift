@@ -81,6 +81,9 @@ enum CoreSelfTest {
             print("The core checks need DOTSNAP_HOME and the made-up screen.")
             return 1
         }
+        check(Rest.patience > CardController.stay, "nothing is let go before the capture in the corner has gone")
+        // Only its own checks let anything go.
+        Rest.patience = .infinity
         kit()
         check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
@@ -95,6 +98,7 @@ enum CoreSelfTest {
         await closer()
         pins()
         await card()
+        await RestSelfTest.run()
         windowAndSettings()
         welcome()
         await about()

@@ -83,7 +83,7 @@ enum Tool: String, CaseIterable {
 @MainActor
 final class Editor {
     private(set) var shot: Shot
-    let picture: CGImage
+    private(set) var picture: CGImage
     let veil: Veil
 
     /// A capture opens on Select: a click on it moves or chooses, and draws nothing by accident.
@@ -122,6 +122,10 @@ final class Editor {
         hideStyle = Preferences.shared.hideStyle
         past = [State(marks: shot.marks, crop: shot.crop)]
     }
+
+    /// Takes the same picture from another place. Nothing else about the work on it changes. The veil is the
+    /// library's own, which hears of it there.
+    func take(_ picture: CGImage) { self.picture = picture }
 
     var scale: CGFloat { CGFloat(shot.scale) }
     var chosenMark: Mark? { shot.marks.first { $0.id == selected } }
