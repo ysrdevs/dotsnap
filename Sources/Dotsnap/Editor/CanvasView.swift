@@ -22,7 +22,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     private var current: Editor? {
         didSet {
             endTyping(keep: true)
-            ground = nil
+            ground = ready
+            ready = nil
             // Another capture is shown whole again.
             if editor?.shot.id != oldValue?.shot.id {
                 chosenZoom = nil
@@ -49,6 +50,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
     /// keeps what was in view and draws only what comes into it.
     private var ground: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
+    /// The same, made in the background for the capture that is about to be opened.
+    private var ready: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
 
     private enum Drag {
         case draw(String)
@@ -81,11 +84,12 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// A capture whose picture is being unpacked in the background, its small copy, and the unpacking once it
     /// was asked for. There is no `current` one meanwhile.
     private var waiting: (editor: Editor, small: CGImage?, work: Operation?)?
-    /// Two at a time: one that was passed over runs to its end, and the next need not wait for it.
+    /// Two at a time: one that was passed over runs to its end, and the next need not wait for it. As urgent as
+    /// the main thread, which waits for it when something is done before the picture is there.
     static let unpacker: OperationQueue = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 2
-        queue.qualityOfService = .userInitiated
+        queue.qualityOfService = .userInteractive
         return queue
     }()
 
@@ -149,28 +153,42 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             sheet.borderWidth = 1
             sheet.contents = waiting.small
         }
-        if waiting.work == nil { self.waiting?.work = unpack(waiting.editor, size: frame.size) }
+        guard waiting.work == nil else { return }
+        let work = unpack(waiting.editor, into: frame)
+        self.waiting?.work = work
     }
 
-    /// Unpacks a picture by drawing it once, as large as it will be shown. macOS keeps what it has unpacked
-    /// with the picture, so drawing the very same one again is quick.
-    private func unpack(_ next: Editor, size: CGSize) -> Operation {
-        let picture = next.picture, id = next.shot.id, scale = dotScale
+    /// Unpacks a picture by drawing it once where it will be shown. macOS keeps what it has unpacked with the
+    /// picture, so drawing the very same one again is quick, and what was drawn is the ground to begin with. If
+    /// that does not fit any more, or never did, `redraw` makes its own as ever.
+    private func unpack(_ next: Editor, into frame: CGRect) -> Operation {
+        let picture = next.picture, id = next.shot.id, full = next.shot.full
+        let zoom = zoom, shown = shown, scale = dotScale, key = groundKey(id, scale)
         let work = BlockOperation { [weak self] in
-            autoreleasepool {
-                _ = Dots.bitmap(size: size, scale: scale) { context in
+            let made = autoreleasepool {
+                Dots.bitmap(size: frame.size, scale: scale) { context in
+                    context.scaleBy(x: zoom, y: zoom)
+                    context.translateBy(x: -shown.minX, y: -shown.minY)
                     context.interpolationQuality = .high
-                    Render.put(picture, in: CGRect(origin: .zero, size: size), context)
+                    Render.put(picture, in: full, context)
                 }
             }
             DispatchQueue.main.async {
                 Library.shared.setUnpacked(id, picture)
                 // One that was passed over only stays unpacked for when it is chosen again.
-                if let self, self.waiting?.editor === next { self.stopWaiting() }
+                guard let self, self.waiting?.editor === next else { return }
+                // Shown as large as this, pixels are drawn as squares and not smoothed.
+                if zoom * scale < 1.99 { self.ready = made.map { ($0, key, frame, frame) } }
+                self.stopWaiting()
             }
         }
         Self.unpacker.addOperation(work)
         return work
+    }
+
+    /// The same for as long as the ground can be used again, moved or not.
+    private func groundKey(_ id: String, _ scale: CGFloat) -> String {
+        "\(id)|\(zoom)|\(scale)|\(shown)|\(sheetFrame.size)"
     }
 
     // MARK: Where things are
@@ -501,7 +519,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if !crisp, scale >= 2 { drawScale = scale / 2 }
         } else {
             // At rest: the picture at its best, made once for this size and place.
-            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
+            let key = groundKey(editor.shot.id, scale)
             if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
                 let old = ground?.key == key ? ground : nil
                 let made = Dots.bitmap(size: seen.size, scale: scale) { context in
