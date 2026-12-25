@@ -18,6 +18,9 @@ final class Library {
     private var pictures: [String: CGImage] = [:]
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
+    /// Captures whose marks or cropping were changed in this run. The small file of one is not read again: the
+    /// writer may not have come to taking the old one away, and that one shows what may since have been hidden.
+    private var changed: Set<String> = []
     private var veils: [String: Veil] = [:]
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
@@ -47,10 +50,23 @@ final class Library {
         NotificationCenter.default.post(name: Self.changed, object: nil)
     }
 
+    /// Taken while a list waits for the writer to pack it: never more than one does.
+    private let packing = DispatchSemaphore(value: 1)
+
+    /// Packing the list takes longer the more captures and marks there are, so the writer does that too, from a
+    /// copy of the list as it is now. If it has yet to pack the one before, this one is packed here: changes that
+    /// come faster than they are written do not pile up, and every one is written in its turn.
     private func keep() {
-        guard let data = try? JSONEncoder().encode(shots) else { return }
-        let index = index
-        writer.async { try? data.write(to: index, options: .atomic) }
+        let index = index, shots = shots
+        if packing.wait(timeout: .now()) == .success {
+            writer.async { [packing] in
+                let data = try? JSONEncoder().encode(shots)
+                packing.signal()
+                try? data?.write(to: index, options: .atomic)
+            }
+        } else if let data = try? JSONEncoder().encode(shots) {
+            writer.async { try? data.write(to: index, options: .atomic) }
+        }
     }
 
     /// Waits until everything asked for so far is on disk. For checks, and before the app quits.
@@ -117,7 +133,7 @@ final class Library {
     /// A small copy for the list, with the marks on it.
     func thumb(_ id: String) -> CGImage? {
         if let made = thumbs[id] { return made }
-        if let read = PictureFile.read(thumbFile(id)) {
+        if !changed.contains(id), let read = PictureFile.read(thumbFile(id)) {
             thumbs[id] = read
             return read
         }
@@ -135,6 +151,7 @@ final class Library {
         guard let at = shots.firstIndex(where: { $0.id == shot.id }), shots[at] != shot else { return }
         shots[at] = shot
         thumbs[shot.id] = nil
+        changed.insert(shot.id)
         let small = thumbFile(shot.id)
         writer.async { try? FileManager.default.removeItem(at: small) }
         keep()
@@ -174,6 +191,7 @@ final class Library {
         pictures[id] = nil
         veils[id] = nil
         thumbs[id] = nil
+        changed.remove(id)
         recent.removeAll { $0 == id }
         let files = [pictureFile(id), thumbFile(id)]
         writer.async { files.forEach { try? FileManager.default.removeItem(at: $0) } }
