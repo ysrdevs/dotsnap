@@ -48,11 +48,60 @@ protocol ScreenSource {
     func grab(_ screen: ScreenInfo) async throws -> CGImage
     /// One window by itself, in pixels, clear outside its rounded corners.
     func grab(_ window: WindowInfo) async throws -> CGImage
+    /// The same, as one of several pictures that share a list.
+    func grab(_ screen: ScreenInfo, from list: ScreenList) async throws -> CGImage
+    func grab(_ window: WindowInfo, from list: ScreenList) async throws -> CGImage
 }
 
 extension ScreenSource {
     /// A source that cannot tell says no: a menu that was never seen is waited for the longest.
     func showsOwnMenu() -> Bool { false }
+    /// Where there is no list to share, every picture is one by itself.
+    func grab(_ screen: ScreenInfo, from list: ScreenList) async throws -> CGImage { try await grab(screen) }
+    func grab(_ window: WindowInfo, from list: ScreenList) async throws -> CGImage { try await grab(window) }
+}
+
+/// macOS's list of what is on the screen, for the length of one capture. macOS wants it for every picture and
+/// takes a moment to make it, so the pictures of one capture share it.
+///
+/// A kept list serves a picture only while nothing that picture depends on has changed. Otherwise, or when
+/// the picture cannot be taken from it, the list is asked for again, as it would be for a picture by itself.
+@MainActor
+final class ScreenList {
+    struct Listed {
+        /// What macOS handed over. A made-up screen has none.
+        var content: SCShareableContent?
+        /// The screens, and the app's own windows that must not be in a picture, just before the list was asked for.
+        var screens: [ScreenInfo]
+        var hidden: Set<UInt32>
+        /// The screens and windows in the list.
+        var displays: Set<UInt32>
+        var windows: [UInt32: CGRect]
+
+        /// Whether a picture of a screen can be taken from it. A window of the app's own that has opened since
+        /// is not in the list, and so could not be left out.
+        func serves(_ screen: ScreenInfo, screens now: [ScreenInfo], hidden own: Set<UInt32>) -> Bool {
+            now == screens && displays.contains(screen.id) && own.isSubset(of: hidden)
+        }
+
+        /// Whether a picture of a window can be taken from it: the window is still there, where it was and as
+        /// large. `frame` is where it is now, or nil when it is not on the screen any more.
+        func serves(_ window: WindowInfo, at frame: CGRect?, screens now: [ScreenInfo]) -> Bool {
+            now == screens && frame != nil && windows[window.id] == frame
+        }
+    }
+
+    private var kept: Listed?
+    /// How many times the list was asked for, for checks.
+    private(set) var asked = 0
+
+    func picture(ifServes serves: (Listed) -> Bool, ask: @MainActor () async throws -> Listed, take: @MainActor (Listed) async throws -> CGImage) async throws -> CGImage {
+        if let kept, serves(kept), let picture = try? await take(kept) { return picture }
+        asked += 1
+        let listed = try await ask()
+        kept = listed
+        return try await take(listed)
+    }
 }
 
 @MainActor
@@ -162,12 +211,29 @@ final class LiveScreen: ScreenSource {
     /// which are there to be seen.
     static var hidden: () -> Set<UInt32> = { [] }
 
-    func grab(_ screen: ScreenInfo) async throws -> CGImage {
+    func grab(_ screen: ScreenInfo) async throws -> CGImage { try await grab(screen, from: ScreenList()) }
+
+    func grab(_ screen: ScreenInfo, from list: ScreenList) async throws -> CGImage {
+        try await list.picture(ifServes: { $0.serves(screen, screens: screens(), hidden: Self.hidden()) }, ask: listed) { listed in
+            guard let content = listed.content, let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
+            let hidden = Self.hidden()
+            let own = content.windows.filter { hidden.contains($0.windowID) }
+            return try await take(SCContentFilter(display: display, excludingWindows: own), whole(screen))
+        }
+    }
+
+    private func listed() async throws -> ScreenList.Listed {
+        let screens = screens(), hidden = Self.hidden()
         let content = try await content()
-        guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
-        let hidden = Self.hidden()
-        let own = content.windows.filter { hidden.contains($0.windowID) }
-        return try await take(SCContentFilter(display: display, excludingWindows: own), whole(screen))
+        return ScreenList.Listed(content: content, screens: screens, hidden: hidden, displays: Set(content.displays.map(\.displayID)),
+                                 windows: Dictionary(content.windows.map { ($0.windowID, $0.frame) }, uniquingKeysWith: { first, _ in first }))
+    }
+
+    /// Where a window on the screen is now, whosever it is.
+    private func frame(of id: UInt32) -> CGRect? {
+        guard let entry = list().first(where: { $0[kCGWindowNumber as String] as? UInt32 == id }),
+              let bounds = entry[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        return CGRect(dictionaryRepresentation: bounds as CFDictionary)
     }
 
     /// One screen the way a capture takes it, but with every window left out except the ones named: the
@@ -206,9 +272,16 @@ final class LiveScreen: ScreenSource {
         return configuration
     }
 
-    func grab(_ window: WindowInfo) async throws -> CGImage {
-        let content = try await content()
-        guard let found = content.windows.first(where: { $0.windowID == window.id }) else { throw CaptureError.windowGone }
+    func grab(_ window: WindowInfo) async throws -> CGImage { try await grab(window, from: ScreenList()) }
+
+    func grab(_ window: WindowInfo, from list: ScreenList) async throws -> CGImage {
+        try await list.picture(ifServes: { $0.serves(window, at: frame(of: window.id), screens: screens()) }, ask: listed) { listed in
+            guard let found = listed.content?.windows.first(where: { $0.windowID == window.id }) else { throw CaptureError.windowGone }
+            return try await alone(found)
+        }
+    }
+
+    private func alone(_ found: SCWindow) async throws -> CGImage {
         let filter = SCContentFilter(desktopIndependentWindow: found)
         let configuration = SCStreamConfiguration()
         let scale = CGFloat(filter.pointPixelScale)

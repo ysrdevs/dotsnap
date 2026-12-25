@@ -60,6 +60,13 @@ of the app's for three looks in a row, a frame apart, with nothing being chosen 
 every other case, such as a menu that never was in the list, it waits 0.35 seconds. Menus of other apps are not
 waited for and stay in.
 
+ScreenCaptureKit wants its list of what is on the screen for every picture, and takes a moment to make it. The
+pictures of one capture share it (`ScreenList`): it is asked for with the first screen, serves the others, and
+serves the window that is clicked in the end. A kept list is used only while nothing the picture depends on has
+changed: the screens are the same, no window of the app's own has opened that would have to be left out, and
+the clicked window is where it was and as large. Otherwise, or when the picture cannot be taken from it, the
+list is asked for again. The screens are still taken one after the other.
+
 ## Choosing
 
 The overlay is one borderless window per screen, above everything, showing that screen's still picture. In
@@ -222,7 +229,8 @@ open -n -W --env DOTSNAP_HOME=/tmp/dotsnap-screen --stdout /tmp/dotsnap-screen.l
 It asks macOS for permission if there is none, which only the person at the Mac can answer. Then it puts up a
 small window of its own with four coloured squares and takes pictures of that window and nothing else: by
 itself, and its screen with every other window left out, once alone and once on a backdrop of the check's own
-that sits under everything else. It checks their size, scale and colours, the see-through corner, and that a
+that sits under everything else. The window is also taken twice from one list, once as it was and once grown.
+It checks their size, scale and colours, the see-through corner, and that a
 place on the screen is the same place in the picture. Only the part under the check's window is kept, in the
 scratch folder. With `--menus` added it opens a menu of its own three times, twice from the menu bar,
 and each time waits for the line in it to be chosen: it checks that the menu is not in the picture a capture

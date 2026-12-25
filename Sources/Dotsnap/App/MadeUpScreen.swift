@@ -22,27 +22,51 @@ final class MadeUpScreen: ScreenSource {
     var ownMenu: () -> Bool = { false }
     /// How many pictures were asked for, so a check can tell when nothing was taken.
     private(set) var grabs = 0
+    /// And how many times the list of what is on the screen was.
+    private(set) var lists = 0
+    /// The screens. Checks may add some, which all show the same.
+    var displays = [screen]
+    /// The app's own windows that must not be in a picture. Checks open some.
+    var hidden: Set<UInt32> = []
+    /// Says before a picture is taken whether it fails, for checks.
+    var fails: () -> Bool = { false }
 
     private var desktop: CGImage?
     private var drawn: [UInt32: CGImage] = [:]
 
-    func screens() -> [ScreenInfo] { [Self.screen] }
+    func screens() -> [ScreenInfo] { displays }
     func windows() -> [WindowInfo] { stack }
     func pointer() -> CGPoint { pointerPlace }
     func showsOwnMenu() -> Bool { ownMenu() }
 
-    func grab(_ screen: ScreenInfo) async throws -> CGImage {
-        guard Permission.state == .granted else { throw CaptureError.notAllowed }
-        guard screen.id == Self.screen.id else { throw CaptureError.noScreen }
-        grabs += 1
-        return whole()
+    func grab(_ screen: ScreenInfo) async throws -> CGImage { try await grab(screen, from: ScreenList()) }
+    func grab(_ window: WindowInfo) async throws -> CGImage { try await grab(window, from: ScreenList()) }
+
+    func grab(_ screen: ScreenInfo, from list: ScreenList) async throws -> CGImage {
+        try await list.picture(ifServes: { $0.serves(screen, screens: displays, hidden: hidden) }, ask: listed) { listed in
+            guard listed.displays.contains(screen.id) else { throw CaptureError.noScreen }
+            if fails() { throw CaptureError.failed("made up") }
+            grabs += 1
+            return whole()
+        }
     }
 
-    func grab(_ window: WindowInfo) async throws -> CGImage {
+    func grab(_ window: WindowInfo, from list: ScreenList) async throws -> CGImage {
+        try await list.picture(ifServes: { $0.serves(window, at: stack.first { $0.id == window.id }?.frame, screens: displays) }, ask: listed) { listed in
+            // As large as the list says it is, right or wrong.
+            guard let frame = listed.windows[window.id] else { throw CaptureError.windowGone }
+            if fails() { throw CaptureError.failed("made up") }
+            grabs += 1
+            var found = window
+            found.frame = frame
+            return picture(of: found)
+        }
+    }
+
+    private func listed() async throws -> ScreenList.Listed {
         guard Permission.state == .granted else { throw CaptureError.notAllowed }
-        guard stack.contains(where: { $0.id == window.id }) else { throw CaptureError.windowGone }
-        grabs += 1
-        return picture(of: window)
+        lists += 1
+        return ScreenList.Listed(screens: displays, hidden: hidden, displays: Set(displays.map(\.id)), windows: Dictionary(uniqueKeysWithValues: stack.map { ($0.id, $0.frame) }))
     }
 
     /// The whole screen: wallpaper, menu bar and the windows from the back one forward.
@@ -64,7 +88,7 @@ final class MadeUpScreen: ScreenSource {
     }
 
     func picture(of window: WindowInfo) -> CGImage {
-        if let made = drawn[window.id] { return made }
+        if let made = drawn[window.id], made.width == Int(window.frame.width * Self.screen.scale), made.height == Int(window.frame.height * Self.screen.scale) { return made }
         let size = window.frame.size
         let image = Dots.bitmap(size: size, scale: Self.screen.scale) { context in
             let shape = CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: 11, cornerHeight: 11, transform: nil)

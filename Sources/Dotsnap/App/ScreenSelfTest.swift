@@ -230,6 +230,31 @@ enum ScreenSelfTest {
             check(false, "a window is captured by itself: \(error.localizedDescription)")
         }
 
+        // Pictures that share a list, as those of one capture do. The window waits a while, as it does while the
+        // user is choosing, and is then made larger.
+        do {
+            let list = ScreenList(), known = WindowInfo(id: id, app: App.name, title: window.title, frame: frame)
+            _ = try await live.grab(known, from: list)
+            try? await Task.sleep(for: .seconds(2))
+            let start = CFAbsoluteTimeGetCurrent()
+            let shared = try await live.grab(known, from: list)
+            let middle = CFAbsoluteTimeGetCurrent()
+            let asked = list.asked
+            let single = try await live.grab(known)
+            print(String(format: "     the window from a list two seconds old: %.0f ms, with a list of its own: %.0f ms", (middle - start) * 1000, (CFAbsoluteTimeGetCurrent() - middle) * 1000))
+            check(asked == 1, "a second picture of a window that stayed as it was takes no second list")
+            check(shared.bytes() != nil && shared.bytes() == single.bytes(), "and is the same picture, pixel for pixel")
+            let before = window.frame
+            window.setFrame(CGRect(x: before.minX, y: before.minY - 60, width: before.width + 80, height: before.height + 60), display: true)
+            try? await Task.sleep(for: .milliseconds(700))
+            let larger = try await live.grab(known, from: list)
+            check(list.asked == 2 && CGFloat(larger.width) == window.frame.width * screen.scale && CGFloat(larger.height) == window.frame.height * screen.scale, "a window that has grown since the list was made is captured at the size it has now")
+            window.setFrame(before, display: true)
+            try? await Task.sleep(for: .milliseconds(700))
+        } catch {
+            check(false, "pictures can share a list: \(error.localizedDescription)")
+        }
+
         // The window's screen the way a capture takes it, with every window but the check's own left out,
         // then cut out the way an area is. Twice: the window alone, and on a backdrop that covers the screen.
         // The whole picture is looked at and never kept: only the part under the check's own window is.
