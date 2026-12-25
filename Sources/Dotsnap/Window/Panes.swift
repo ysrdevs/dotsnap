@@ -498,11 +498,18 @@ final class SettingsPane: FlippedView {
         folderRow = folderLine
         add("Permissions", [SettingRow("Screen recording", detail: "To take a capture", control: screenAccess), folderLine])
         screenAccess.onChange = { [weak self] in self?.needsLayout = true }
+        // Also called when the app comes forward, so all of Settings is right again after System Settings.
         folderAccess.onChange = { [weak self] in self?.refresh() }
 
-        login.onChange = { [weak self] on in
-            if LoginItem.state == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
-            self?.refresh()
+        login.onChange = { [weak self] _ in
+            LoginItem.click()
+            self?.showLogin()
+        }
+        NotificationCenter.default.addObserver(forName: LoginItem.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.login.letGo()
+                self?.showLogin()
+            }
         }
         updates.onChange = { Preferences.shared.checksForUpdates = $0 }
         check.action = { Updates.check(byHand: true) }
@@ -564,9 +571,8 @@ final class SettingsPane: FlippedView {
         let count = Library.shared.shots.count
         historyRow?.name.stringValue = count == 0 ? "Nothing kept yet" : "\(count) \(count == 1 ? "capture" : "captures"), \(Words.size(Library.shared.bytes))"
         clearAll.isEnabled = count > 0
-        let state = LoginItem.state
-        login.isOn = state != .off
-        loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
+        showLogin()
+        LoginItem.look()
         for (accent, swatch) in colours { swatch.isOn = preferences.accent == accent }
         screenAccess.refresh()
         folderAccess.refresh()
@@ -586,6 +592,16 @@ final class SettingsPane: FlippedView {
         }
         groups.forEach { group in group.rows.forEach { $0.needsLayout = true } }
         needsLayout = true
+    }
+
+    /// Shows what macOS said about opening at login. Before it has said anything the switch is grey. This
+    /// asks nothing, so an answer never leads to another question.
+    private func showLogin() {
+        let state = LoginItem.state
+        login.isEnabled = state != nil
+        login.isOn = state == .on || state == .needsApproval
+        loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
+        loginRow?.needsLayout = true
     }
 
     /// Asks before every kept capture goes. Saved files are not touched.

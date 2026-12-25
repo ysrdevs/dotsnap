@@ -28,10 +28,11 @@ enum AppMenu {
         menu.addItem(.separator())
         menu.addItem(ActionItem("Open \(App.name)") { MainWindow.shared.show(.capture) })
         menu.addItem(ActionItem("Settings…", key: ",") { MainWindow.shared.show(.settings) })
-        let login = LoginItem.state
-        menu.addItem(ActionItem(login == .needsApproval ? "Open at Login (allow it in System Settings)" : "Open at Login", checked: login != .off) {
-            if login == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(login == .off) }
-        })
+        let login = ActionItem("Open at Login") { LoginItem.click() }
+        menu.addItem(login)
+        self.login = login
+        showLogin()
+        LoginItem.look()
         let colour = NSMenuItem(title: "Colour", action: nil, keyEquivalent: "")
         let colours = NSMenu()
         colours.autoenablesItems = false
@@ -47,6 +48,19 @@ enum AppMenu {
         menu.addItem(.separator())
         menu.addItem(ActionItem("About \(App.name)") { AboutWindowController.shared.show() })
         menu.addItem(ActionItem("Quit \(App.name)", key: "q") { NSApp.terminate(nil) })
+    }
+
+    /// The line for opening at login in the menu filled last.
+    private static weak var login: ActionItem?
+
+    /// Shows what macOS said about opening at login, also in a menu that is open. Before it has said anything
+    /// the line is grey.
+    static func showLogin() {
+        guard let login else { return }
+        let state = LoginItem.state
+        login.title = state == .needsApproval ? "Open at Login (allow it in System Settings)" : "Open at Login"
+        login.state = state == .on || state == .needsApproval ? .on : .off
+        login.isEnabled = state != nil
     }
 
     /// Lights the dots in another colour, everywhere at once.

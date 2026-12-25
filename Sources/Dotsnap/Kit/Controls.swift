@@ -194,9 +194,17 @@ final class DotSwitch: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override var intrinsicContentSize: NSSize { Self.size }
 
-    override func mouseDown(with event: NSEvent) {}
+    private var held = false
+
+    override func mouseDown(with event: NSEvent) { held = true }
+
+    /// What the switch shows has changed by itself: a click that began before that was meant for something
+    /// else, and does nothing.
+    func letGo() { held = false }
 
     override func mouseUp(with event: NSEvent) {
+        guard held else { return }
+        held = false
         guard isEnabled, bounds.insetBy(dx: -6, dy: -6).contains(convert(event.locationInWindow, from: nil)) else { return }
         press()
     }

@@ -70,6 +70,15 @@ While a shortcut is being set in Settings the others are paused, so pressing one
 The menu bar item is there unless Settings switch it off (`showsMenuBarIcon`, `StatusItemController.apply`).
 Without it the shortcuts still fire, and opening the app again shows its window: that is the way back in.
 
+### Open at login
+
+`LoginItem` reads macOS's own list of login items, and changes it only on a click. Asking macOS holds up whoever
+asks for some milliseconds, so Settings and the menu show what it said last (`state`) and ask again in the
+background (`look`): after the app opens, when the menu opens, and whenever Settings is shown or refreshed,
+which the app coming forward does too. An answer that differs corrects the switch and the line in the menu, also while the menu is open.
+Until the first answer both are grey. A click (`click`) waits for the answer of that moment, and changes
+the list only if that is still what was shown; otherwise it just shows how things are.
+
 ## Captures and marks
 
 A `Shot` is one capture: when, how, from which app or screen, its size in pixels, its scale, its `Mark`s and
