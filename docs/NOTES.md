@@ -98,6 +98,21 @@ dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the p
 marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.
 A capture opens with Select as its tool, not a drawing one: a click on a picture just opened draws nothing.
 
+### Opening a capture
+
+The pictures of the last few captures are held, and one of those is shown at once. Any other has to be unpacked
+from its PNG first, which takes far longer than a frame for a whole screen. ImageIO does that when a picture is
+first drawn, so `CanvasView` has it drawn once in the background (`unpack`), as it will be shown, and the
+window never stops for it. Until then the capture's small copy lies in exactly the picture's place. The `Editor`
+is there from the start, with the picture still packed: tools, marks, undo and zoom work as ever, and Copy, Save
+and Pin draw from the picture itself, waiting for what is left of the unpacking. So does the canvas as soon as a
+mark is drawn or a crop is changed, since the small copy does not show it.
+
+The last capture chosen wins. Two at most are unpacked at a time, and one that was passed over before its turn
+never is. Nothing else is kept: macOS holds what it has unpacked together with the picture and lets go of it when
+memory is short, as before. A capture changed in this run shows the plain well and not its small copy, which could
+still be the one from before a part was hidden (`Library.smallCopyAtHand`).
+
 ### A closer look
 
 Left alone the picture is fitted into the pane and never shown larger than it was on screen (`fit`). Scrolling,
@@ -198,7 +213,7 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
-what happens without permission, how long
+what happens without permission, captures opened from their files and worked on before they are unpacked, how long
 drawing takes, and at the end that nothing was asked of macOS.
 
 `update` covers versions, GitHub's answer, the notes, the update window's states, and an install on a copy in a

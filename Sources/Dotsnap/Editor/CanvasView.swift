@@ -15,8 +15,9 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 chosenZoom = nil
                 middle = nil
                 hurried = false
-                prepareHalves()
             }
+            waitIfPacked()
+            prepareHalves()
             editor?.changed = { [weak self] in self?.editorChanged() }
             needsLayout = true
             redraw()
@@ -65,6 +66,19 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     private var hurried = false
     private var finish: DispatchWorkItem?
     private var typing: (field: NSTextField, mark: Mark, isNew: Bool)?
+    /// The open capture as it was opened, for as long as its picture is still being unpacked.
+    private var waitingFor: Shot?
+    /// The capture's small copy, shown in the picture's place meanwhile. Nil shows the plain well.
+    private var standIn: CGImage?
+    /// Pictures being unpacked, and any that wait for their turn.
+    private var unpacking: [(picture: CGImage, work: Operation)] = []
+    /// Two at a time: one that was passed over runs to its end, and the next need not wait for it.
+    static let unpacker: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
 
     static let margin: CGFloat = 28
     /// How close, in points, the pointer has to be to a handle or a thin mark.
@@ -250,7 +264,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     var halvesReady: Int { halves.count }
 
     private func prepareHalves() {
-        guard let editor else {
+        guard let editor, waitingFor == nil else {
             halves = []
             halvesFor = ""
             return
@@ -340,6 +354,112 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         return super.resignFirstResponder()
     }
 
+    // MARK: Waiting for the picture
+
+    /// Where the picture lies while it is drawn: all that laying it into a bitmap needs to know.
+    private struct Place: Sendable {
+        let id: String
+        let full: CGRect, shown: CGRect, frame: CGRect, seen: CGRect
+        let zoom: CGFloat, scale: CGFloat
+
+        /// Pixels of the screen to a pixel of the picture.
+        var ratio: CGFloat { zoom * scale }
+        /// Each pixel of the picture as a square of whole pixels of the screen, where it is shown that large:
+        /// looked at closely, a capture shows its pixels and not a blur of them.
+        var crisp: Bool { ratio >= 3 || (ratio >= 1.99 && abs(ratio - ratio.rounded()) < 0.01) }
+        /// The same for as long as a bitmap of the picture can be used again, moved or not.
+        var key: String { "\(id)|\(zoom)|\(scale)|\(shown)|\(frame.size)" }
+
+        /// Lays the untouched picture into a bitmap of the part on show.
+        func lay(_ picture: CGImage, _ quality: CGInterpolationQuality, in context: CGContext) {
+            context.saveGState()
+            context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
+            context.scaleBy(x: zoom, y: zoom)
+            context.translateBy(x: -shown.minX, y: -shown.minY)
+            context.interpolationQuality = quality
+            Render.put(picture, in: full, context)
+            context.restoreGState()
+        }
+    }
+
+    /// Whether the picture is still being unpacked and the small copy, or the plain well, is shown for it.
+    /// Everything else about the capture is there from the start: the tools, the marks and the way back are the
+    /// editor's, and what is copied or saved meanwhile is drawn from the picture itself.
+    var isWaiting: Bool { waitingFor != nil }
+    /// For checks: how many pictures are being unpacked or wait for it, and how many were in this run.
+    var unpackingNow: Int { unpacking.count }
+    private(set) var unpackedSoFar = 0
+
+    private func waitIfPacked() {
+        // What was passed over and has not begun is not begun any more.
+        unpacking.removeAll { passed in
+            guard passed.picture !== editor?.picture, !passed.work.isExecuting else { return false }
+            passed.work.cancel()
+            return true
+        }
+        waitingFor = nil
+        standIn = nil
+        guard let editor, Library.shared.isPacked(editor.shot.id, editor.picture) else { return }
+        waitingFor = editor.shot
+        standIn = Library.shared.smallCopyAtHand(editor.shot.id)
+    }
+
+    /// Whether what the small copy shows is still what there is to see.
+    private var standsIn: Bool {
+        guard let editor, let waitingFor else { return false }
+        return editor.shot == waitingFor && shown == waitingFor.frame && typing?.isNew != false
+    }
+
+    /// The small copy in exactly the place of the picture, made larger by the window server.
+    private func showStandIn(_ place: Place) {
+        withoutAnimation {
+            sheet.isHidden = standIn == nil
+            sheet.frame = place.frame
+            sheet.borderWidth = place.seen == place.frame ? 1 : 0
+            sheet.contents = standIn
+        }
+    }
+
+    /// Unpacks the open capture's picture off the main thread, by drawing it there as it will be shown. macOS
+    /// keeps what it has unpacked with the picture and lets go of it when memory is short, so the picture that
+    /// is worked on, copied and saved is the very same one as ever.
+    private func unpack(_ editor: Editor, _ place: Place) {
+        let picture = editor.picture, shot = editor.shot
+        guard !unpacking.contains(where: { $0.picture === picture }) else { return }
+        let work = BlockOperation()
+        work.addExecutionBlock { [weak self, unowned work] in
+            autoreleasepool {
+                let ground = Dots.bitmap(size: place.seen.size, scale: place.scale) { place.lay(picture, place.crisp ? .none : .high, in: $0) }
+                let veil = Veil(picture)
+                veil.prepare(for: shot)
+                let done = ObjectIdentifier(work)
+                DispatchQueue.main.async { self?.unpacked(done, picture, ground: ground, veil: veil, place) }
+            }
+        }
+        unpacking.append((picture, work))
+        Self.unpacker.addOperation(work)
+    }
+
+    private func unpacked(_ work: ObjectIdentifier, _ picture: CGImage, ground made: CGImage?, veil: Veil, _ place: Place) {
+        unpacking.removeAll { ObjectIdentifier($0.work) == work }
+        unpackedSoFar += 1
+        Library.shared.setUnpacked(place.id, picture)
+        // The last capture chosen is the one shown: any other only stays unpacked for when it is.
+        guard waitingFor != nil, let editor, editor.picture === picture else { return }
+        editor.veil.adopt(veil)
+        ground = made.map { ($0, place.key, place.frame, place.seen) }
+        stopWaiting()
+        redraw()
+    }
+
+    /// From here on the picture itself is drawn. If it is still being unpacked, drawing it waits for that.
+    private func stopWaiting() {
+        waitingFor = nil
+        standIn = nil
+        if let editor { Library.shared.setUnpacked(editor.shot.id, editor.picture) }
+        prepareHalves()
+    }
+
     // MARK: Drawing
 
     override func layout() {
@@ -393,21 +513,17 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             withoutAnimation { sheet.isHidden = true }
             return
         }
-        // Each pixel of the picture as a square of whole pixels of the screen, where it is shown that large:
-        // looked at closely, a capture shows its pixels and not a blur of them.
-        let ratio = zoom * scale
-        let crisp = ratio >= 3 || (ratio >= 1.99 && abs(ratio - ratio.rounded()) < 0.01)
-        let full = editor.shot.full
-        // Lays the untouched picture into a bitmap of the part on show.
-        func lay(_ picture: CGImage, _ quality: CGInterpolationQuality, in context: CGContext) {
-            context.saveGState()
-            context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
-            context.scaleBy(x: zoom, y: zoom)
-            context.translateBy(x: -shown.minX, y: -shown.minY)
-            context.interpolationQuality = quality
-            Render.put(picture, in: full, context)
-            context.restoreGState()
+        let place = Place(id: editor.shot.id, full: editor.shot.full, shown: shown, frame: frame, seen: seen, zoom: zoom, scale: scale)
+        if waitingFor != nil {
+            if standsIn {
+                showStandIn(place)
+                unpack(editor, place)
+                return
+            }
+            // Something was drawn or cropped already, and that is shown on the picture itself.
+            stopWaiting()
         }
+        let ratio = place.ratio, crisp = place.crisp
         // While the size is changing the picture is drawn in a hurry: from the smaller copy nearest above
         // the size on show, and where the screen has pixels to spare at half as many each way. Nothing of
         // that is kept.
@@ -419,13 +535,13 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if !crisp, scale >= 2 { drawScale = scale / 2 }
         } else {
             // At rest: the picture at its best, made once for this size and place.
-            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
+            let key = place.key
             if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
                 let old = ground?.key == key ? ground : nil
                 let made = Dots.bitmap(size: seen.size, scale: scale) { context in
                     let all = CGRect(origin: .zero, size: seen.size)
                     guard let old else {
-                        lay(editor.picture, crisp ? .none : .high, in: context)
+                        place.lay(editor.picture, crisp ? .none : .high, in: context)
                         return
                     }
                     // The same size, moved: what was in view is kept, and only the strips that came into
@@ -448,7 +564,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                     for strip in strips where strip.width > 0 && strip.height > 0 {
                         context.saveGState()
                         context.clip(to: strip)
-                        lay(editor.picture, crisp ? .none : .high, in: context)
+                        place.lay(editor.picture, crisp ? .none : .high, in: context)
                         context.restoreGState()
                     }
                 }
@@ -468,7 +584,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 context.interpolationQuality = .none
                 Render.put(still, in: CGRect(origin: .zero, size: seen.size), context)
             } else {
-                lay(source, crisp ? .none : .low, in: context)
+                place.lay(source, crisp ? .none : .low, in: context)
             }
             context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
             context.scaleBy(x: zoom, y: zoom)

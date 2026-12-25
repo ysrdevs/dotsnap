@@ -19,6 +19,10 @@ final class Library {
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
     private var veils: [String: Veil] = [:]
+    /// Large pictures read from their file and not unpacked yet: drawing one the first time takes a moment.
+    private var packed: Set<String> = []
+    /// Captures whose marks or cropping were changed in this run.
+    private var changedNow: Set<String> = []
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
 
@@ -97,8 +101,23 @@ final class Library {
         // A picture that is still being written is in `pictures`, so the file is whole by the time it is read.
         guard let read = PictureFile.read(pictureFile(id)) else { return nil }
         remember(read, for: id)
+        // A small one is unpacked within a frame, and is drawn at once.
+        if read.width * read.height > 1_000_000 { packed.insert(id) }
         return read
     }
+
+    /// Whether drawing this picture of a capture would first have to unpack it.
+    func isPacked(_ id: String, _ picture: CGImage) -> Bool { packed.contains(id) && pictures[id] === picture }
+
+    /// Says that a picture has been drawn. One let go of and read again since is another, still packed.
+    func setUnpacked(_ id: String, _ picture: CGImage) {
+        if pictures[id] === picture { packed.remove(id) }
+    }
+
+    /// The small copy the list shows, if it is there and sure to be right. After a change in this run it may be
+    /// the one from before, read again before the writer took its file away: what has been hidden since would
+    /// be seen.
+    func smallCopyAtHand(_ id: String) -> CGImage? { changedNow.contains(id) ? nil : thumbs[id] }
 
     func veil(_ id: String) -> Veil? {
         if let made = veils[id], pictures[id] != nil { return made }
@@ -134,6 +153,7 @@ final class Library {
     func update(_ shot: Shot) {
         guard let at = shots.firstIndex(where: { $0.id == shot.id }), shots[at] != shot else { return }
         shots[at] = shot
+        changedNow.insert(shot.id)
         thumbs[shot.id] = nil
         let small = thumbFile(shot.id)
         writer.async { try? FileManager.default.removeItem(at: small) }
