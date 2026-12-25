@@ -10,6 +10,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         didSet {
             endTyping(keep: true)
             ground = nil
+            whole = nil
             // Another capture is shown whole again.
             if editor?.shot.id != oldValue?.shot.id {
                 chosenZoom = nil
@@ -36,6 +37,20 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
     /// keeps what was in view and draws only what comes into it.
     private var ground: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
+    /// All of the untouched picture at one size, laid out in the background: once it is there it is the ground,
+    /// and moving the picture is a plain copy too. The picture is put into the object that was asked for, so
+    /// one that comes too late is in nobody's hands.
+    @MainActor
+    private final class Whole {
+        let key: String
+        /// It was made, or could not be: then there is no picture, and none is tried for again.
+        var isDone = false
+        var image: CGImage?
+        init(_ key: String) { self.key = key }
+    }
+    private var whole: Whole?
+    /// One at a time: one that is no longer wanted when its turn comes is passed over.
+    private static let laying = DispatchQueue(label: "com.ysr.dotsnap.whole", qos: .userInitiated)
 
     private enum Drag {
         case draw(String)
@@ -228,12 +243,21 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     }
 
     /// Draws fast from now on, until nothing has changed for a moment.
-    private func hurry() {
+    func hurry() {
         hurried = true
         finish?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.finishDrawing() }
+        let work = DispatchWorkItem { [weak self] in self?.restNow() }
         finish = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    /// The size has rested. The best picture is worked out in the background, and the fast one stays on show
+    /// until it is there.
+    func restNow() {
+        finish?.cancel()
+        finish = nil
+        guard hurried else { return }
+        if !layWhole() { finishDrawing() }
     }
 
     /// Draws the picture at its best, if the last drawing was a fast one.
@@ -245,7 +269,69 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         redraw()
     }
 
+    /// What a bitmap of the untouched picture is made for: used again only while all of this is the same.
+    private var sizeKey: String { "\(editor?.shot.id ?? "")|\(zoom)|\(dotScale)|\(shown)|\(sheetFrame.size)" }
+
+    /// Has all of the picture laid out at the size on show, unless it was already. Only where it is seen, and
+    /// where it is shrunk: from a pixel for a pixel on it is drawn quickly without, and would hold more than the
+    /// picture itself. Tells whether it is still being worked out: then `finishDrawing` follows if the picture on
+    /// show is a fast one.
+    @discardableResult
+    private func layWhole() -> Bool {
+        let scale = dotScale, zoom = zoom
+        guard let editor, zoom * scale < 1, window?.isVisible == true, !isHiddenOrHasHiddenAncestor else { return false }
+        let key = sizeKey
+        if let whole, whole.key == key { return !whole.isDone }
+        let next = Whole(key)
+        whole = next
+        let picture = editor.picture, full = editor.shot.full, shown = shown, size = sheetFrame.size
+        Self.laying.async { [weak self, weak next] in
+            let made = next == nil ? nil : autoreleasepool {
+                Dots.bitmap(size: size, scale: scale) { context in
+                    context.scaleBy(x: zoom, y: zoom)
+                    context.translateBy(x: -shown.minX, y: -shown.minY)
+                    context.interpolationQuality = .high
+                    Render.put(picture, in: full, context)
+                }
+            }
+            DispatchQueue.main.async { [weak self, weak next] in
+                next?.image = made
+                next?.isDone = true
+                // A picture left fast while this was made is drawn at its best now, with it, or without if it was
+                // let go of. Not while the size is changing again or another is made: those end the same way.
+                guard let self, self.hurried, self.finish == nil, self.whole === next else { return }
+                self.finishDrawing()
+            }
+        }
+        return true
+    }
+
+    /// Lets go of the picture laid out as a whole, which can be as large as the capture, once nobody sees it.
+    /// The part in view is kept, as it is where there never was more.
+    func giveBackWhole() {
+        if let ground, ground.image === whole?.image {
+            let seen = ground.frame.intersection(bounds)
+            let part = Dots.bitmap(size: seen.size, scale: dotScale) { context in
+                context.interpolationQuality = .none
+                Render.put(ground.image, in: ground.seen.offsetBy(dx: -seen.minX, dy: -seen.minY), context)
+            }
+            self.ground = part.map { ($0, ground.key, ground.frame, seen) }
+        }
+        whole = nil
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        giveBackWhole()
+    }
+
     var isHurried: Bool { hurried }
+    /// For checks: whether all of the picture was asked for at the size on show, whether it is there, whether it
+    /// is what was last drawn from, and a way to be without it.
+    var isWholeWanted: Bool { whole != nil }
+    var isWholeReady: Bool { whole?.image != nil }
+    var isWholeInUse: Bool { isWholeReady && ground?.image === whole?.image }
+    func forgetWhole() { whole = nil }
     /// For checks: how many smaller copies of the picture are ready.
     var halvesReady: Int { halves.count }
 
@@ -408,6 +494,11 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             Render.put(picture, in: full, context)
             context.restoreGState()
         }
+        let key = sizeKey
+        if let whole, whole.key != key {
+            if ground?.image === whole.image { ground = nil }
+            self.whole = nil
+        }
         // While the size is changing the picture is drawn in a hurry: from the smaller copy nearest above
         // the size on show, and where the screen has pixels to spare at half as many each way. Nothing of
         // that is kept.
@@ -419,8 +510,12 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if !crisp, scale >= 2 { drawScale = scale / 2 }
         } else {
             // At rest: the picture at its best, made once for this size and place.
-            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
-            if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
+            // Larger than the view it can be moved: then it is worth having all of it.
+            if isZoomed { layWhole() }
+            let isEven = [frame.minX - seen.minX, frame.minY - seen.minY, seen.width, seen.height, frame.width, frame.height].allSatisfy { ($0 * scale).rounded() == $0 * scale }
+            if let all = whole?.image, isEven {
+                ground = (all, key, frame, frame)
+            } else if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
                 let old = ground?.key == key ? ground : nil
                 let made = Dots.bitmap(size: seen.size, scale: scale) { context in
                     let all = CGRect(origin: .zero, size: seen.size)
@@ -466,7 +561,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             // The dots of the well show through a capture's clear parts, such as round window corners.
             if let still {
                 context.interpolationQuality = .none
-                Render.put(still, in: CGRect(origin: .zero, size: seen.size), context)
+                Render.put(still, in: (ground?.seen ?? seen).offsetBy(dx: -seen.minX, dy: -seen.minY), context)
             } else {
                 lay(source, crisp ? .none : .low, in: context)
             }

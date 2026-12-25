@@ -349,6 +349,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         root.editor.canvas.endTyping(keep: true)
+        root.editor.canvas.giveBackWhole()
         guard !Self.offScreen else { return }
         NSApp.setActivationPolicy(.accessory)
     }
