@@ -33,8 +33,6 @@ enum Capturer {
             needsPermission()
             return nil
         }
-        // One at a time: the last capture is everywhere it goes before the next one is taken.
-        Library.shared.settleNew()
         busy = true
         lastError = nil
         defer { busy = false }
@@ -45,14 +43,16 @@ enum Capturer {
             switch mode {
             case .screen:
                 guard let screen = Screens.screen(at: source.pointer(), among: screens) else { throw CaptureError.noScreen }
-                let picture = try await source.grab(screen)
+                let picture = try await look { try await source.grab(screen) }
                 return finish(picture, mode: .screen, source: screen.name, scale: screen.scale, on: screen)
             case .area, .window:
                 // The screens are taken first and shown still, so what is chosen is what was there when the
                 // shortcut was pressed: an open menu stays open in the picture.
-                var frozen: [(ScreenInfo, CGImage)] = []
-                for screen in screens { frozen.append((screen, try await source.grab(screen))) }
-                let windows = source.windows()
+                let (frozen, windows) = try await look {
+                    var frozen: [(ScreenInfo, CGImage)] = []
+                    for screen in screens { frozen.append((screen, try await source.grab(screen))) }
+                    return (frozen, source.windows())
+                }
                 guard let pick = await OverlayController.shared.pick(mode: mode, screens: frozen, windows: windows) else { return nil }
                 switch pick {
                 case .area(let screen, let rect):
@@ -78,6 +78,30 @@ enum Capturer {
         }
     }
 
+    /// The screen is being pictured for a capture.
+    private static var looking = false
+    /// The corner of the last capture, when it was ready while the screen was being pictured.
+    private static var corner: (() -> Void)?
+
+    /// Pictures the screen for a capture, and only then waits until the last one is everywhere it goes. So the
+    /// picture is of the moment the shortcut was pressed, and everything after it is still one at a time.
+    private static func look<T>(_ picture: () async throws -> T) async throws -> T {
+        looking = true
+        defer {
+            looking = false
+            corner?()
+            corner = nil
+            Library.shared.settleNew()
+        }
+        return try await picture()
+    }
+
+    /// Shows a capture in the corner. A window that opens while the screen is being pictured could turn up in the
+    /// picture, for macOS leaves out only what it knew of when it began, so the corner waits for that.
+    private static func show(_ shot: Shot, on screen: ScreenInfo) {
+        if looking { corner = { taken(shot, screen) } } else { taken(shot, screen) }
+    }
+
     private static func finish(_ picture: CGImage, mode: CaptureMode, source: String, scale: CGFloat, on screen: ScreenInfo) -> Shot {
         let preferences = Preferences.shared, library = Library.shared
         let claim = preferences.copiesAfterCapture ? Clipboard.claim() : nil
@@ -95,7 +119,7 @@ enum Capturer {
             let thumb = hasThumb ? nil : Render.thumb(shot, picture: picture)
             Handback.leave {
                 if let thumb { library.keep(newThumb: thumb, for: shot.id) }
-                taken(shot, screen)
+                show(shot, on: screen)
             }
             if let format {
                 Exporter.save(shot, picture, as: format, to: folder) { result in

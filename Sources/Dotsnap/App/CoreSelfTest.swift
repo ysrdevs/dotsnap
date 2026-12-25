@@ -109,6 +109,7 @@ enum CoreSelfTest {
         await about()
         savingByHand()
         await FolderSelfTest.run()
+        await NextCaptureSelfTest.run()
         await permission()
         timing()
         nothingAsked()
@@ -782,6 +783,7 @@ enum CoreSelfTest {
                 case 14:
                     preferences.copiesAfterCapture = Int.random(in: 0..<4, using: &chance) > 0
                     preferences.savesAfterCapture = Bool.random(using: &chance)
+                    source.pause = Int.random(in: 0..<4, using: &chance)
                     preferences.format = Int.random(in: 0..<4, using: &chance) == 0 ? .jpeg : .png
                 case 15:
                     let slow = UInt32.random(in: 0..<6000, using: &chance), full = Int.random(in: 0..<3, using: &chance) == 0
@@ -825,6 +827,7 @@ enum CoreSelfTest {
             let names = Set(((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") })
             if names != Set(shots.flatMap { ["\($0.shot.id).png", "\($0.shot.id).small.png"] }) { fail("a file of a capture that is gone") }
         }
+        source.pause = 0
         wrong.prefix(5).forEach { print("      \($0)") }
         check(wrong.isEmpty, "\(steps) steps in sixty orders, \(taken) captures among them: none lost, none stale, none out of turn, each file and name as it has to be")
         check(early > 20 && marked > 100, "and the clipboard was looked at while a capture was on its way")
@@ -2165,7 +2168,12 @@ private final class HandedScreen: ScreenSource {
     func screens() -> [ScreenInfo] { [ScreenInfo(id: 1, name: "Test", frame: CGRect(x: 0, y: 0, width: 240, height: 160), scale: 2)] }
     func windows() -> [WindowInfo] { [] }
     func pointer() -> CGPoint { .zero }
-    func grab(_ screen: ScreenInfo) async throws -> CGImage { picture }
+    /// How long taking a picture takes, in milliseconds.
+    var pause = 0
+    func grab(_ screen: ScreenInfo) async throws -> CGImage {
+        if pause > 0 { try? await Task.sleep(for: .milliseconds(pause)) }
+        return picture
+    }
     func grab(_ window: WindowInfo) async throws -> CGImage { throw CaptureError.windowGone }
 
     /// A picture of colours that change from pixel to pixel, different for every number.

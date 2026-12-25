@@ -224,15 +224,24 @@ final class NumberedScreen: ScreenSource {
     /// The picture handed over last.
     private(set) var last = NumberedScreen.picture(0)
     private(set) var grabs = 0
+    /// Called when a picture is asked for, and while it is being taken.
+    var onGrab: () -> Void = {}
+    var during: (() async throws -> Void)?
 
     func screens() -> [ScreenInfo] { [ScreenInfo(id: 1, name: "Test", frame: CGRect(x: 0, y: 0, width: 240, height: 160), scale: 2)] }
     func windows() -> [WindowInfo] { [] }
     func pointer() -> CGPoint { .zero }
     func grab(_ window: WindowInfo) async throws -> CGImage { throw CaptureError.windowGone }
     func grab(_ screen: ScreenInfo) async throws -> CGImage {
+        onGrab()
         grabs += 1
-        last = Self.picture(grabs)
-        return last
+        let picture = Self.picture(grabs)
+        last = picture
+        if let during {
+            self.during = nil
+            try await during()
+        }
+        return picture
     }
 
     private static func picture(_ number: Int) -> CGImage {

@@ -138,10 +138,16 @@ dragged out as a file, and has buttons to copy, save and pin.
 
 Packing a whole screen takes a good part of a second, so `Capturer` does not wait for it. Everything of a new
 capture is done on the library's one queue, in this order: the clipboard, the history's file, the small copy and the
-corner, and the file for the folder, packed. One rule keeps that as safe as doing it on the spot: until all of that is
-done, the next one is not taken, and it is not marked or cropped; whoever wants to waits (`Library.settleNew`). So the
-picture as it was taken is never packed for anybody once something on it is hidden, and nothing is ever handed out in
-another order. What the queue leaves for the main thread goes through `Handback`, so
+corner, and the file for the folder, packed. One rule keeps that as safe
+as doing it on the spot: until all of that is done, the next one is not taken in, and it is not marked or cropped;
+whoever wants to waits (`Library.settleNew`). So the picture as it was taken is never packed for anybody once something
+on it is hidden, and nothing is ever handed out in another order.
+
+One thing of the next capture does not wait: its look at the screen (`Capturer.look`), so that the picture is of the
+moment the shortcut was pressed. The last capture is waited for right after, before there is anything to choose. While
+the screen is being pictured the corner is not shown: macOS leaves out only the windows it knew of when it began.
+
+What the queue leaves for the main thread goes through `Handback`, so
 that whoever waits can do it there and then.
 
 The clipboard is emptied the moment a capture is taken and gets the real data once that is packed, never a promise
@@ -230,7 +236,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, a capture's way to the clipboard and the
 folder with a slow disk, a full one and an app that quits, saving by hand with the capture changed or gone right
-after, a folder that takes its time, is full or goes away, all of that and more in sixty orders drawn from fixed
+after, a folder that takes its time, is full or goes away, a capture begun while the last one is on its way,
+all of that and more in sixty orders drawn from fixed
 seeds, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
