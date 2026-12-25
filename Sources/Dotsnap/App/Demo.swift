@@ -171,6 +171,9 @@ enum Demo {
         let library = Library.shared
         let chart = library.shots.first { $0.source == MadeUpScreen.charts.app }
         let pin = chart.flatMap { PinController.shared.pin($0.id) }
+        // The scene is put together in sRGB, whatever colours this Mac's screen has.
+        pin?.window?.colorSpace = .sRGB
+        pin?.show()
         pin?.setHovering(step == 1)
         CardController.shared.show(shot)
         let card = CardController.shared.view

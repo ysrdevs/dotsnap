@@ -125,6 +125,14 @@ A pinned picture is a borderless, non-activating panel at the floating level tha
 times its size. A capture with see-through parts, such as a window with its shadow, is pinned with no frame
 of its own.
 
+What its layer is handed is already in the colours of the screen it is on (`PinView.turned`). Core Animation turns
+every `CGImage` it is handed, on the main thread and one core, which for a whole screen is most of the wait for the
+pin. The same drawing done here in strips on all cores, into a surface the window server reads where it is, gives
+the same bytes. The surface has to hold the screen's colours and say so: one in sRGB is turned by the graphics chip
+after the picture is made smaller, and comes out up to 14 of 255 apart. On a screen with other colours the picture
+is turned again. On an sRGB screen, or where it cannot be done, the layer is handed the `CGImage`. Copy uses that
+picture, never the surface.
+
 After a capture taken while the window is closed, `CardController` shows it small in the corner of the screen
 it came from for six seconds, longer while the pointer is on it. The card can be dragged out as a file, and
 has buttons to copy, save and pin.
