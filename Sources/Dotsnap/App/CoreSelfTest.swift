@@ -532,7 +532,15 @@ enum CoreSelfTest {
         let never = await capture(.window) { failures = 2 }
         check(never.shot == nil && never.lists == 2 && Capturer.lastError == CaptureError.failed("made up").errorDescription, "and one that cannot be taken from that either has failed")
 
-        // Between the pictures of two screens.
+        // When something happens between the pictures of two screens.
+        var pictures = 0
+        source.fails = { pictures += 1; return pictures == 2 }
+        let second = await capture(.area)
+        check(second.shot != nil && second.lists == 2 && second.grabs == 3, "the same goes for the picture of another screen")
+        pictures = 0
+        source.fails = { pictures += 1; return pictures >= 2 }
+        let neither = await Capturer.run(.area)
+        check(neither == nil && pictures == 3 && Capturer.lastError == CaptureError.failed("made up").errorDescription, "which has failed when it cannot be taken from a new list either")
         source.fails = { source.hidden = [9]; return false }
         let opened = await capture(.area)
         check(opened.shot != nil && opened.lists == 2 && opened.grabs == 3, "a window of the app's own that opens between two screens is in the list of the next")
