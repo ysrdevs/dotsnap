@@ -12,6 +12,11 @@ enum Capturer {
     static var needsPermission: () -> Void = {}
     /// Called with every new capture.
     static var taken: (Shot, ScreenInfo) -> Void = { _, _ in }
+    /// While a window's shadow is being drawn: waits for it and takes the capture in. Quitting calls it, so
+    /// that the capture is not lost.
+    private(set) static var land: (() -> Void)?
+    /// The shortcut pressed again meanwhile: those captures begin once that one is in.
+    private static var next: [CheckedContinuation<Void, Never>] = []
 
     /// Starts a capture and does not wait for it. `delay` gives a menu time to close first.
     static func start(_ mode: CaptureMode, delay: TimeInterval = 0) {
@@ -24,6 +29,8 @@ enum Capturer {
     /// Takes one capture. Returns it, or nil when it was given up or could not be taken.
     @discardableResult
     static func run(_ mode: CaptureMode) async -> Shot? {
+        // A window that only waits for its shadow is taken already: the shortcut again means another capture.
+        if land != nil { await withCheckedContinuation { next.append($0) } }
         // The shortcut again while choosing gives the capture up, like pressing Escape.
         if busy {
             OverlayController.shared.cancel()
@@ -58,11 +65,25 @@ enum Capturer {
                     return finish(part, mode: .area, source: screen.name, scale: screen.scale, on: screen)
                 case .window(let window):
                     let screen = Screens.screen(at: CGPoint(x: window.frame.midX, y: window.frame.midY), among: screens) ?? screens[0]
-                    var picture = try await source.grab(window)
+                    let picture = try await source.grab(window)
                     // What macOS hands over decides the scale: a window is as many pixels as it is.
                     let scale = window.frame.width > 0 ? max((CGFloat(picture.width) / window.frame.width).rounded(), 1) : screen.scale
-                    if Preferences.shared.windowShadow, let shadowed = Trim.shadowed(picture, scale: scale) { picture = shadowed }
-                    return finish(picture, mode: .window, source: window.app, scale: scale, on: screen)
+                    guard Preferences.shared.windowShadow else { return finish(picture, mode: .window, source: window.app, scale: scale, on: screen) }
+                    // The shadow of a large window takes a while, so it is drawn away from the main thread.
+                    var shadowed: CGImage?, shot: Shot?
+                    let drawing = DispatchWorkItem { autoreleasepool { shadowed = Trim.shadowed(picture, scale: scale) } }
+                    land = {
+                        land = nil
+                        drawing.wait()
+                        shot = finish(shadowed ?? picture, mode: .window, source: window.app, scale: scale, on: screen)
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async(execute: drawing)
+                    await withCheckedContinuation { done in drawing.notify(queue: .main) { done.resume() } }
+                    land?()
+                    // They go on after this capture has returned.
+                    next.forEach { $0.resume() }
+                    next = []
+                    return shot
                 }
             }
         } catch {

@@ -51,6 +51,9 @@ Retina capture opens at the size it had on screen.
 
 macOS is asked for a window without its shadow (`ignoreShadowsSingleWindow`). When Shadow Around a Window is on
 the app draws its own (`Trim.shadowed`), the same on every Mac, on a see-through margin.
+That takes a while for a large window, so it is done away from the main thread and the capture arrives once it
+is there. The shortcut pressed again meanwhile begins its capture after that one is in, and quitting waits for
+it too (`Capturer.land`).
 
 ## Choosing
 

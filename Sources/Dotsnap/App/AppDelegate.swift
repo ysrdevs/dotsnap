@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Capturer.land?()
         MainWindow.shared.root.editor.canvas.endTyping(keep: true)
         Library.shared.flush()
         Hotkeys.release()
