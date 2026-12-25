@@ -6,7 +6,9 @@ import ScreenCaptureKit
 ///
 /// It puts up a small window of its own with four coloured squares, captures that window by itself and then
 /// its screen with every other window left out, and looks at where the colours are. Nothing else of the Mac
-/// is ever in a picture, and the pictures stay in the scratch home. With `--real-folder` it also asks macOS
+/// is ever in a picture, and the pictures stay in the scratch home. With `--menus` it also opens a menu of its
+/// own three times and waits for the user to choose the line in it, to see that a capture chosen from a menu
+/// has no menu in it. With `--real-folder` it also asks macOS
 /// about the Desktop folder, as the welcome page's button does. If macOS has not allowed captures yet, it asks, which
 /// brings up macOS's own question: so it is only ever run with the user at the Mac.
 @MainActor
@@ -54,6 +56,89 @@ enum ScreenSelfTest {
         let begin = CFAbsoluteTimeGetCurrent()
         let again = FolderAccess.reachable(place.root)
         check(first == again && CFAbsoluteTimeGetCurrent() - begin < 0.5, "asked again, macOS gives the same answer at once, with no question")
+    }
+
+    /// How many pixels of a picture are pink, as the square in the check's menu is, however faded.
+    private static func pink(_ image: CGImage) -> Int {
+        guard let bytes = image.bytes() else { return -1 }
+        return stride(from: 0, to: bytes.count, by: 4).reduce(0) { count, at in
+            let green = Int(bytes[at + 1]) + 16
+            return count + (Int(bytes[at]) > green && Int(bytes[at + 2]) > green ? 1 : 0)
+        }
+    }
+
+    /// With `--menus`: whether a menu of the app's own is gone from the picture a capture chosen in it takes.
+    /// The menu has a pink square in it. It is looked for in a picture with every window of other apps left
+    /// out: while the menu is open, where it must be, and at the moment the capture would begin.
+    private static func menus(_ live: LiveScreen, on screen: ScreenInfo, over view: NSView, keeping kept: Set<UInt32>) async {
+        let square = NSImage(size: NSSize(width: 40, height: 40), flipped: false) { rect in
+            NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        let item = NSStatusBar.system.statusItem(withLength: 44)
+        item.button?.image = NSImage(systemSymbolName: "checkmark.square", accessibilityDescription: nil)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        NSApp.activate(ignoringOtherApps: true)
+        try? await Task.sleep(for: .milliseconds(700))
+
+        /// Opens the menu, waits for the user to choose its line, and gives back what `look` sees at the moment
+        /// a capture would begin. The line can be chosen once the open menu was looked at.
+        func choose(_ what: String, open: @escaping (NSMenu) -> Void, look: @escaping () async throws -> CGImage) async -> CGImage? {
+            var result: CGImage?, over = false
+            let line = ActionItem("Choose this line with the pointer", enabled: false) {
+                let start = CFAbsoluteTimeGetCurrent()
+                Task { @MainActor in
+                    let seen = MenuWatch.shared.seen
+                    await MenuWatch.shared.gone()
+                    print(String(format: "     %@: the capture begins %.0f ms after the choice, where it was %.0f before; the open menu was %@ in the list of windows", what, (CFAbsoluteTimeGetCurrent() - start) * 1000, MenuWait.longest * 1000, seen ? "seen" : "NOT seen"))
+                    result = try? await look()
+                    over = true
+                }
+            }
+            line.image = square
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.addItem(line)
+            // Not from here: an open menu holds up whoever opened it, and this has to go on meanwhile.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated { open(menu) } }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+            for _ in 0..<600 where !MenuWatch.shared.isOpen { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(600))
+            let shown = (try? await live.grab(screen, leavingOutAllBut: kept, ownStay: true)).map(pink) ?? 0
+            check(shown > 100, "\(what): the open menu can be seen in a picture (\(shown) pink pixels)")
+            line.isEnabled = true
+            for _ in 0..<600 where !over { try? await Task.sleep(for: .milliseconds(100)) }
+            if !over { menu.cancelTracking() }
+            check(over, "\(what): its line was chosen, within a minute")
+            return result
+        }
+        let bar: (NSMenu) -> Void = { menu in
+            item.menu = menu
+            item.button?.performClick(nil)
+        }
+        let own = { try await live.grab(screen, leavingOutAllBut: kept, ownStay: true) }
+        let under: (NSMenu) -> Void = { $0.popUp(positioning: nil, at: CGPoint(x: 0, y: view.bounds.height + 8), in: view) }
+        for (what, open) in [("a menu under a button", under), ("the menu bar item's menu", bar)] {
+            let left = await choose(what, open: open, look: own).map(pink)
+            check(left == 0, "\(what): nothing of it is in the picture (\(left ?? -1) pink pixels)")
+        }
+        // The item in the menu bar is lit while its menu is open. Only the place of the check's own is looked at.
+        guard let place = item.button?.window?.frame, let primary = NSScreen.screens.first?.frame.height,
+              screen.frame.contains(CGPoint(x: place.midX, y: primary - place.midY)) else {
+            print("     the check's item in the menu bar is not on this screen, so its light was not looked at")
+            return
+        }
+        let part = CGRect(x: place.minX - screen.frame.minX, y: primary - place.maxY - screen.frame.minY, width: place.width, height: place.height)
+        let first = await choose("the menu bar item's light", open: bar) { try await live.grab(screen, part: part) }
+        try? await Task.sleep(for: .seconds(1))
+        let later = try? await live.grab(screen, part: part)
+        guard let a = first?.bytes(), let b = later?.bytes(), a.count == b.count, !a.isEmpty else {
+            check(false, "the menu bar item can be looked at")
+            return
+        }
+        let apart = zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) } * 100 / a.count
+        check(apart < 300, "the menu bar item is as dark in the picture as it is a second later (apart by \(Double(apart) / 100) of 255)")
     }
 
     static func run() async -> Int {
@@ -186,6 +271,7 @@ enum ScreenSelfTest {
                 check(false, "a screen is captured (\(way)): \(error.localizedDescription)")
             }
         }
+        if CommandLine.arguments.contains("--menus") { await menus(live, on: screen, over: content, keeping: [id, backdrop.screenNumber ?? 0]) }
         if CommandLine.arguments.contains("--real-folder") { await desktopFolder() }
         check(Library.shared.shots.isEmpty, "the check keeps nothing in a history")
         print("     pictures of the check's own window are in \(folder.path)")

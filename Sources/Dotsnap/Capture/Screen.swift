@@ -42,10 +42,17 @@ protocol ScreenSource {
     func windows() -> [WindowInfo]
     /// Where the pointer is.
     func pointer() -> CGPoint
+    /// Whether a menu of the app's own is on screen, open or fading.
+    func showsOwnMenu() -> Bool
     /// The whole of one screen, in its own pixels.
     func grab(_ screen: ScreenInfo) async throws -> CGImage
     /// One window by itself, in pixels, clear outside its rounded corners.
     func grab(_ window: WindowInfo) async throws -> CGImage
+}
+
+extension ScreenSource {
+    /// A source that cannot tell says no: a menu that was never seen is waited for the longest.
+    func showsOwnMenu() -> Bool { false }
 }
 
 @MainActor
@@ -114,10 +121,14 @@ final class LiveScreen: ScreenSource {
         }
     }
 
+    /// What the window server has on the screen, the front window first.
+    private func list() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
     func windows() -> [WindowInfo] {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         let own = Int(getpid())
-        return list.compactMap { entry in
+        return list().compactMap { entry in
             guard (entry[kCGWindowLayer as String] as? Int) == 0,
                   (entry[kCGWindowOwnerPID as String] as? Int) != own,
                   (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
@@ -126,6 +137,18 @@ final class LiveScreen: ScreenSource {
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   frame.width >= 40, frame.height >= 40 else { return nil }
             return WindowInfo(id: id, app: entry[kCGWindowOwnerName as String] as? String ?? "", title: entry[kCGWindowName as String] as? String ?? "", frame: frame)
+        }
+    }
+
+    func showsOwnMenu() -> Bool { Self.hasMenu(list(), of: getpid()) }
+
+    /// Whether a list of windows has a menu of that process in it. Menus are not among `NSApp.windows`, but
+    /// the window server knows them, by their level. One that has faded away altogether is not seen any more.
+    static func hasMenu(_ list: [[String: Any]], of process: pid_t) -> Bool {
+        list.contains { entry in
+            (entry[kCGWindowOwnerPID as String] as? Int) == Int(process)
+                && (entry[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.popUpMenuWindow))
+                && (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0
         }
     }
 
@@ -148,13 +171,26 @@ final class LiveScreen: ScreenSource {
     }
 
     /// One screen the way a capture takes it, but with every window left out except the ones named: the
-    /// desktop, the menu bar and the Dock are windows too. Only the screen check uses it, on windows it puts
-    /// up itself.
-    func grab(_ screen: ScreenInfo, leavingOutAllBut windows: Set<UInt32>) async throws -> CGImage {
+    /// desktop, the menu bar and the Dock are windows too. With `ownStay` everything of the app's own stays in
+    /// as well, its menus among it. Only the screen check uses it, on windows it puts up itself.
+    func grab(_ screen: ScreenInfo, leavingOutAllBut windows: Set<UInt32>, ownStay: Bool = false) async throws -> CGImage {
         let content = try await content()
         guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
         guard windows.allSatisfy({ id in content.windows.contains { $0.windowID == id } }) else { throw CaptureError.windowGone }
-        return try await take(SCContentFilter(display: display, excludingWindows: content.windows.filter { !windows.contains($0.windowID) }), whole(screen))
+        let others = content.windows.filter { !windows.contains($0.windowID) && !(ownStay && $0.owningApplication?.processID == getpid()) }
+        return try await take(SCContentFilter(display: display, excludingWindows: others), whole(screen))
+    }
+
+    /// A small part of one screen, given in points from its top left, and nothing around it. Only the screen
+    /// check uses it, on the place of its own item in the menu bar.
+    func grab(_ screen: ScreenInfo, part: CGRect) async throws -> CGImage {
+        let content = try await content()
+        guard let display = content.displays.first(where: { $0.displayID == screen.id }) else { throw CaptureError.noScreen }
+        let configuration = whole(screen)
+        configuration.width = Int((part.width * screen.scale).rounded())
+        configuration.height = Int((part.height * screen.scale).rounded())
+        configuration.sourceRect = part
+        return try await take(SCContentFilter(display: display, excludingWindows: []), configuration)
     }
 
     private func whole(_ screen: ScreenInfo) -> SCStreamConfiguration {

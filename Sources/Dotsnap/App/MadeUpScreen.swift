@@ -18,6 +18,8 @@ final class MadeUpScreen: ScreenSource {
     var pointerPlace = CGPoint(x: 720, y: 450)
     /// Front first. Checks may reorder or empty it.
     var stack = [browser, notes, charts]
+    /// Whether a menu of the app's own is said to be on the screen. Checks let one come and go.
+    var ownMenu: () -> Bool = { false }
     /// How many pictures were asked for, so a check can tell when nothing was taken.
     private(set) var grabs = 0
 
@@ -27,6 +29,7 @@ final class MadeUpScreen: ScreenSource {
     func screens() -> [ScreenInfo] { [Self.screen] }
     func windows() -> [WindowInfo] { stack }
     func pointer() -> CGPoint { pointerPlace }
+    func showsOwnMenu() -> Bool { ownMenu() }
 
     func grab(_ screen: ScreenInfo) async throws -> CGImage {
         guard Permission.state == .granted else { throw CaptureError.notAllowed }
