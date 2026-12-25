@@ -63,6 +63,47 @@ enum CoreSelfTest {
         return await task.value
     }
 
+    /// The made-up screen with a Charts window whose pixels are not handed over until `open` is called: its
+    /// shadow takes as long as a check needs it to. Five seconds at most, so that nothing hangs.
+    private final class HeldWindow: ScreenSource, @unchecked Sendable {
+        private let screen = MadeUpScreen()
+        private let gate = DispatchSemaphore(value: 0)
+        private let bytes: Data
+        let picture: CGImage
+        /// Whether the main thread was ever the one to draw it, and whether the picture was let go of.
+        private(set) var readOnMain = false
+        private(set) var released = false
+
+        init() {
+            picture = screen.picture(of: MadeUpScreen.charts)
+            bytes = picture.dataProvider!.data! as Data
+        }
+
+        nonisolated func open() { gate.signal() }
+        func screens() -> [ScreenInfo] { screen.screens() }
+        func windows() -> [WindowInfo] { screen.windows() }
+        func pointer() -> CGPoint { screen.pointer() }
+        func grab(_ screen: ScreenInfo) async throws -> CGImage { try await self.screen.grab(screen) }
+
+        func grab(_ window: WindowInfo) async throws -> CGImage {
+            var calls = CGDataProviderDirectCallbacks(version: 0, getBytePointer: nil, releaseBytePointer: nil, getBytesAtPosition: { info, to, from, count in
+                let held = Unmanaged<HeldWindow>.fromOpaque(info!).takeUnretainedValue()
+                if Thread.isMainThread { held.readOnMain = true }
+                _ = held.gate.wait(timeout: .now() + 5)
+                held.gate.signal()
+                let end = min(Int(from) + count, held.bytes.count)
+                guard end > Int(from) else { return 0 }
+                held.bytes.copyBytes(to: to.assumingMemoryBound(to: UInt8.self), from: Int(from)..<end)
+                return end - Int(from)
+            }, releaseInfo: { info in
+                let held = Unmanaged<HeldWindow>.fromOpaque(info!).takeRetainedValue()
+                held.released = true
+            })
+            let provider = CGDataProvider(directInfo: Unmanaged.passRetained(self).toOpaque(), size: off_t(bytes.count), callbacks: &calls)!
+            return CGImage(width: picture.width, height: picture.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: picture.bytesPerRow, space: picture.colorSpace!, bitmapInfo: picture.bitmapInfo, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
+        }
+    }
+
     private static func near(_ a: CGPoint, _ b: CGPoint, _ slack: CGFloat = 1.5) -> Bool {
         abs(a.x - b.x) <= slack && abs(a.y - b.y) <= slack
     }
@@ -95,6 +136,7 @@ enum CoreSelfTest {
         await closer()
         pins()
         await card()
+        await shadows()
         windowAndSettings()
         welcome()
         await about()
@@ -1157,6 +1199,71 @@ enum CoreSelfTest {
         corner.show(shot)
         corner.view?.close.action?()
         check(!corner.isShowing, "the card's own button closes it")
+    }
+
+    /// A window's shadow is drawn away from the main thread: what may happen before it is there.
+    private static func shadows() async {
+        let library = Library.shared
+        let usual = Screens.source
+        defer { Screens.source = usual }
+        /// Clicks the held window, and comes back while its shadow is being drawn.
+        func click() async -> (HeldWindow, Task<Shot?, Never>) {
+            let held = HeldWindow()
+            Screens.source = held
+            let task = Task { @MainActor in await Capturer.run(.window) }
+            await until { OverlayController.shared.isOpen }
+            if let view = OverlayController.shared.views.first {
+                view.pointerMoved(to: CGPoint(x: 200, y: 200))
+                view.release()
+            }
+            await until { Capturer.land != nil }
+            return (held, task)
+        }
+
+        // Quitting: macOS calls this and the app is gone when it returns.
+        let count = library.shots.count
+        let (last, fifth) = await click()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { last.open() }
+        AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        let kept = library.shots.first
+        check(library.shots.count == count + 1 && kept?.mode == .window, "quitting waits for the shadow and takes the capture in")
+        check(kept.map { PictureFile.read(library.folder.appendingPathComponent("\($0.id).png"))?.width == $0.width } == true, "and its file is whole")
+        let same = await fifth.value
+        check(same?.id == kept?.id && library.shots.count == count + 1, "it is not taken in twice")
+
+        // The shortcut meanwhile for something that has to be chosen.
+        let (slow, third) = await click()
+        let fourth = Task { @MainActor in await Capturer.run(.area) }
+        await wait(0.05)
+        check(!OverlayController.shared.isOpen, "no choosing begins before the shadow is there")
+        slow.open()
+        let taken = await third.value
+        await until { OverlayController.shared.isOpen }
+        check(taken != nil && OverlayController.shared.isOpen && Capturer.busy, "then it does")
+        OverlayController.shared.cancel()
+        let givenUp = await fourth.value
+        check(givenUp == nil && !Capturer.busy, "and can be given up")
+
+        let before = library.shots.count
+        let (held, first) = await click()
+        check(Capturer.land != nil && Capturer.busy && library.shots.count == before, "while a window's shadow is drawn the app goes on answering")
+        // Too late to change this capture, and the shortcut again, for the whole screen.
+        Preferences.shared.windowShadow = false
+        let second = Task { @MainActor in await Capturer.run(.screen) }
+        await wait(0.05)
+        check(library.shots.count == before && Capturer.busy, "the shortcut again meanwhile waits for that capture")
+        held.open()
+        let window = await first.value, screen = await second.value
+        Preferences.shared.windowShadow = true
+        check(window?.mode == .window && screen?.mode == .screen, "and neither of the two is lost")
+        check(library.shots.count == before + 2 && library.shots.prefix(2).map(\.id) == [screen, window].compactMap { $0?.id }, "each is in the history once, the later one first")
+        check(await until { clipboardSize() == CGSize(width: 2880, height: 1800) }, "and the later one is on the clipboard")
+        let whole = Trim.shadowed(held.picture, scale: 2)
+        check(!held.readOnMain, "the main thread draws nothing of the shadow")
+        check(window != nil && window.flatMap { library.picture($0.id)?.dataProvider?.data as Data? } == whole?.dataProvider?.data as Data?, "the shadow is the same to the last byte")
+        check(!Capturer.busy && Capturer.land == nil && Capturer.lastError == nil, "nothing is left waiting afterwards")
+        check(await until { held.released }, "and the window's own picture is let go of")
+        CardController.shared.dismiss()
     }
 
     // MARK: The window
