@@ -59,7 +59,8 @@ final class EmptyPane: FlippedView {
             addSubview(key)
             addSubview(name)
         }
-        start.action = { Capturer.start(.area, delay: 0.2) }
+        // No menu to wait for, and the window this is in is never in a picture.
+        start.action = { Capturer.start(.area) }
         NotificationCenter.default.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }

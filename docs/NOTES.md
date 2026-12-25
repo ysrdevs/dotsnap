@@ -52,6 +52,9 @@ Retina capture opens at the size it had on screen.
 macOS is asked for a window without its shadow (`ignoreShadowsSingleWindow`). When Shadow Around a Window is on
 the app draws its own (`Trim.shadowed`), the same on every Mac, on a see-through margin.
 
+A shortcut and the button in the empty window start at once: the app's own windows are not in the picture. A
+capture chosen from a menu of the app's own waits 0.35 seconds, as a menu fades after the choice and would be in it.
+
 ## Choosing
 
 The overlay is one borderless window per screen, above everything, showing that screen's still picture. In
