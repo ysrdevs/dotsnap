@@ -140,8 +140,10 @@ Every PNG of a megabyte of pixels or more is packed by `Packer`, on up to eight 
 The picture is cut into strips of rows; each is packed by itself with the system's zlib and is an `IDAT` part of
 its own, and together they are one ordinary stream. What stands before the pixels (size, colours, dots per inch)
 is what ImageIO writes for one pixel of the same picture, with the real size put in, so a file says no more
-and no less than before, and reads back as the same picture. `Packer` takes the layouts the screen and `Render` hand over
-(eight bits, `RGBA` or `BGRA`, with or without alpha); anything else, or anything that fails, is packed by ImageIO.
+and no less than before, and reads back as the same picture. No file is used unseen: `Packer.holds` takes the
+finished one apart again and compares every pixel with what CoreGraphics draws for the picture, and what stands
+before the pixels with ImageIO's own. `Packer` takes the layouts the screen and `Render` hand over (eight bits,
+`RGBA` or `BGRA`, with or without alpha); anything else, and any file that is not right, is packed by ImageIO.
 
 ## Permissions
 
