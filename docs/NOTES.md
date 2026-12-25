@@ -131,14 +131,14 @@ times its size. A capture with see-through parts, such as a window with its shad
 of its own.
 
 After a capture taken while the window is closed, `CardController` shows it small in the corner of the screen
-it came from for six seconds, once its small copy is made, longer while the pointer is on it. The card can be
+it came from for six seconds, once it can be pasted, longer while the pointer is on it. The card can be
 dragged out as a file, and has buttons to copy, save and pin.
 
 ## Files and the clipboard
 
 Packing a whole screen takes a good part of a second, so `Capturer` does not wait for it. Everything of a new
-capture is done on the library's one queue, in this order: the clipboard, the history's file, the small copy and the
-corner, and the file for the folder, packed. One rule keeps that as safe
+capture is done on the library's one queue, in this order: the clipboard, the corner, the history's file, and the file
+for the folder, packed. The small copy for the corner is made while the picture is packed. One rule keeps that as safe
 as doing it on the spot: until all of that is done, the next one is not taken in, and it is not marked or cropped;
 whoever wants to waits (`Library.settleNew`). So the picture as it was taken is never packed for anybody once something
 on it is hidden, and nothing is ever handed out in another order.

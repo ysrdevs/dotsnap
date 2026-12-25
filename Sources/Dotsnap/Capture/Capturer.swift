@@ -106,21 +106,27 @@ enum Capturer {
         let preferences = Preferences.shared, library = Library.shared
         let claim = preferences.copiesAfterCapture ? Clipboard.claim() : nil
         let format = preferences.savesAfterCapture ? preferences.format : nil, folder = preferences.saveFolder
-        // The rest is done in the background in this order: the clipboard, the history, the corner, the folder.
-        // So whoever sees the capture in the corner can paste it.
-        let shot = library.add(picture, mode: mode, source: source, scale: Double(scale)) { png in
-            guard let claim else { return }
-            let tiff = PictureFile.tiff(picture, scale: Double(scale))
-            Handback.leave { Clipboard.fill(claim, png: png, tiff: tiff) }
-        }
-        library.underway = shot.id
-        let hasThumb = library.hasThumb(shot.id)
-        library.inBackground {
-            let thumb = hasThumb ? nil : Render.thumb(shot, picture: picture)
+        let shot = Shot(mode: mode, source: source, width: picture.width, height: picture.height, scale: Double(scale))
+        // The small copy for the corner is made while the picture is packed.
+        nonisolated(unsafe) var thumb: CGImage?
+        let shrinking = DispatchWorkItem { autoreleasepool { thumb = Render.thumb(shot, picture: picture) } }
+        DispatchQueue.global(qos: .userInitiated).async(execute: shrinking)
+        // The rest is done in the background in this order: the clipboard, the corner, the history, the folder.
+        // So whoever sees the capture in the corner can paste it, and neither waits for a disk.
+        library.add(shot, picture) { png in
+            if let png, let claim {
+                let tiff = PictureFile.tiff(picture, scale: Double(scale))
+                Handback.leave { Clipboard.fill(claim, png: png, tiff: tiff) }
+            }
+            shrinking.wait()
+            let small = thumb
             Handback.leave {
-                if let thumb { library.keep(newThumb: thumb, for: shot.id) }
+                if let small { library.keep(newThumb: small, for: shot.id) }
                 show(shot, on: screen)
             }
+        }
+        library.underway = shot.id
+        library.inBackground {
             if let format {
                 Exporter.save(shot, picture, as: format, to: folder) { result in
                     if case .failure(let failure) = result { lastError = failure.localizedDescription }

@@ -95,13 +95,15 @@ final class Library {
     /// Takes in a new capture, puts it first and chooses it.
     @discardableResult
     func add(_ picture: CGImage, mode: CaptureMode, source: String, scale: Double, date: Date = Date()) -> Shot {
-        add(picture, mode: mode, source: source, scale: scale, date: date) { _ in }
+        let shot = Shot(date: date, mode: mode, source: source, width: picture.width, height: picture.height, scale: scale)
+        add(shot, picture) { _ in }
+        return shot
     }
 
-    /// The same for a capture just taken. `packed` gets the untouched picture as PNG, away from the main
-    /// thread, before that is written.
-    func add(_ picture: CGImage, mode: CaptureMode, source: String, scale: Double, date: Date = Date(), packed: @escaping (Data) -> Void) -> Shot {
-        let shot = Shot(date: date, mode: mode, source: source, width: picture.width, height: picture.height, scale: scale)
+    /// The same for a capture just taken. `packed` gets the untouched picture as PNG, or nil if it could not be
+    /// packed, away from the main thread, before that is written.
+    func add(_ shot: Shot, _ picture: CGImage, packed: @escaping (Data?) -> Void) {
+        let scale = shot.scale
         shots.insert(shot, at: 0)
         remember(picture, for: shot.id)
         writeAgain()
@@ -109,7 +111,7 @@ final class Library {
         let file = pictureFile(shot.id), id = shot.id, writeFile = writeFile
         inBackground {
             let png = PictureFile.data(picture, format: .png, scale: scale)
-            if let png { packed(png) }
+            packed(png)
             let written = Self.write(png, to: file, writeFile)
             Handback.leave { Library.shared.wrote(id, written, written ? nil : png) }
         }
@@ -117,7 +119,6 @@ final class Library {
         keep()
         // Choosing it is what announces it.
         selected = shot.id
-        return shot
     }
 
     /// Does something with a capture away from the main thread, after everything asked for before it.
@@ -229,11 +230,8 @@ final class Library {
         }
     }
 
-    /// Whether a capture has its small copy already: the list makes one at once when there is a list.
-    func hasThumb(_ id: String) -> Bool { thumbs[id] != nil }
-
-    /// Takes in a small copy of a capture as it was taken, made in the background. One of a capture that was
-    /// deleted meanwhile is of no use any more.
+    /// Takes in a small copy of a capture as it was taken, made in the background. The list may have made one
+    /// already, and one of a capture that was deleted meanwhile is of no use any more.
     func keep(newThumb made: CGImage, for id: String) {
         if thumbs[id] == nil, shot(id) != nil { keep(thumb: made, for: id) }
     }

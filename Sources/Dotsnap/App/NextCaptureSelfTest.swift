@@ -150,5 +150,23 @@ enum NextCaptureSelfTest {
         _ = await Capturer.run(.screen)
         source.during = nil
         check(ended, "an app that quits while it pictures the screen has the last capture everywhere")
+
+        // A history's disk that takes its time holds up neither the clipboard nor the corner.
+        Capturer.settle()
+        corner.dismiss()
+        let disk = DispatchSemaphore(value: 0)
+        library.writeFile = { _ = disk.wait(timeout: .now() + 3); try history($0, $1) }
+        let slow = await Capturer.run(.screen)
+        await until { corner.isShowing }
+        check(slow != nil && corner.view?.id == slow?.id && board.data(forType: .png) == packed(source.last) && slow.map { isThere($0.id) } == false, "a capture can be pasted and is in the corner before the history's file is written")
+        check(slow.flatMap { library.rendered($0.id) }?.bytes() == slow.flatMap { Render.image($0, picture: source.last) }?.bytes() && library.waiting == 1, "it is held until then, and can be saved, copied and dragged out")
+        disk.signal()
+        Capturer.settle()
+        check(slow.map { isThere($0.id) } == true && library.waiting == 0, "and the file comes")
+        corner.dismiss()
+        library.writeFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        let full = await Capturer.run(.screen)
+        library.settle()
+        check(full != nil && corner.view?.id == full?.id && library.waiting == 1, "with a full disk it is in the corner too")
     }
 }
