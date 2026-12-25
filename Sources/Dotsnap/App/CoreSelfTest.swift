@@ -89,6 +89,7 @@ enum CoreSelfTest {
         await captures()
         history()
         marks()
+        arrows()
         files()
         editorModel()
         canvas()
@@ -522,6 +523,67 @@ enum CoreSelfTest {
         check(Render.hit(box, at: CGPoint(x: 2, y: 100), scale: 2, slack: 6) && !Render.hit(box, at: CGPoint(x: 100, y: 100), scale: 2, slack: 6), "a box is found on its edge, so what is inside it can still be clicked")
         check(Render.handles(box).count == 4 && Render.handles(line).count == 2 && Render.handles(words).isEmpty, "a box has four corners to pull, a line two ends, words none")
         check(Render.distance(CGPoint(x: 5, y: 5), CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0)) == 5, "distance to a stretch of line")
+    }
+
+    /// An arrow is worked out in the rectangle it stays inside. Drawn with all the room there is it has to come
+    /// out the same to the last byte, whatever its length and way and however the drawing is scaled.
+    private static func arrows() {
+        let width = 420, height = 320
+        func drawn(_ zoom: CGFloat, _ move: CGPoint, clear: Bool, _ body: (CGContext) -> Void) -> [UInt8]? {
+            Dots.bitmap(size: CGSize(width: width, height: height), scale: 1) { context in
+                context.setFillColor(RGB(0x7FA0C0).cg(clear ? 0.5 : 1))
+                context.fill(CGRect(x: 0, y: 0, width: clear ? width / 2 : width, height: height))
+                context.scaleBy(x: zoom, y: zoom)
+                context.translateBy(x: move.x, y: move.y)
+                body(context)
+            }?.dataProvider?.data.map { [UInt8]($0 as Data) }
+        }
+        // As `Render` draws it, but for the rectangle.
+        func roomy(_ mark: Mark, scale: CGFloat, zoom: CGFloat, in context: CGContext) {
+            let thick = Render.pick(Render.widths, mark.weight) * scale
+            context.setShadow(offset: CGSize(width: 0, height: -1.2 * scale * zoom), blur: 3.5 * scale * zoom, color: RGB.black.cg(0.38))
+            context.setFillColor(mark.ink.rgb.cg())
+            context.setStrokeColor(mark.ink.rgb.cg())
+            context.setLineWidth(thick * 0.3)
+            context.setLineJoin(.round)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.addPath(Render.arrow(from: mark.a, to: mark.b, width: thick))
+            context.drawPath(using: .fillStroke)
+            context.endTransparencyLayer()
+        }
+        var differ = 0, unseen = 0, count = 0, out: CGFloat = 0
+        // Straight ones fill their rectangle to its edge, so half of them are.
+        let turns: [CGFloat] = [0, 90, 180, 270, 17, 45, 131, 248]
+        for (index, zoom) in [1, 0.31, 0.73, 1.37, 5.2].enumerated() {
+            for scale in [1.0, 2, 3] {
+                for weight in 1...3 {
+                    for (turn, degrees) in turns.enumerated() {
+                        for (at, length) in [0, 0.4, 9, 60, 170, 4000].enumerated() {
+                            // In the middle, at the left edge, and starting outside the picture.
+                            let start = [CGPoint(x: 210, y: 160), CGPoint(x: 0, y: 160.4), CGPoint(x: 431, y: 97)][(count / 5) % 3]
+                            let a = CGPoint(x: start.x / zoom, y: start.y / zoom)
+                            let mark = Mark(kind: .arrow, a: a, b: CGPoint(x: a.x + cos(degrees * .pi / 180) * length / zoom, y: a.y + sin(degrees * .pi / 180) * length / zoom), ink: Ink.allCases[(at + turn) % 8], weight: weight)
+                            let move = CGPoint(x: CGFloat(index) * 0.27, y: CGFloat(index) * -0.41)
+                            var shot = Shot(mode: .area, width: width, height: height, scale: scale)
+                            shot.marks = [mark]
+                            let thick = Render.pick(Render.widths, weight) * scale
+                            let outline = Render.arrow(from: mark.a, to: mark.b, width: thick).copy(strokingWithWidth: thick * 0.3, lineCap: .butt, lineJoin: .round, miterLimit: 10).boundingBoxOfPath
+                            let room = Render.bounds(mark, scale: scale)
+                            out = max(out, room.minX - outline.minX, room.minY - outline.minY, outline.maxX - room.maxX, outline.maxY - room.maxY)
+                            let veil = Veil(plain(2, 2))
+                            let clear = count % 2 == 1
+                            let now = drawn(zoom, move, clear: clear) { Render.marks(shot, veil: veil, in: $0) }
+                            if now == nil || now != drawn(zoom, move, clear: clear, { roomy(mark, scale: scale, zoom: zoom, in: $0) }) { differ += 1 }
+                            if now == drawn(zoom, move, clear: clear, { _ in }) { unseen += 1 }
+                            count += 1
+                        }
+                    }
+                }
+            }
+        }
+        check(differ == 0, "\(count) arrows of every length, way and size are the same to the last byte as with all the room there is (\(differ) are not)")
+        check(out < 0.05, "none reaches out of the rectangle it is said to stay inside")
+        check(unseen < count / 3, "and most of them are in the picture to be compared")
     }
 
     private static func files() {
@@ -1350,6 +1412,18 @@ enum CoreSelfTest {
         let each = (CFAbsoluteTimeGetCurrent() - start) / 5 * 1000
         print(String(format: "     a whole screen with seven marks is drawn in %.1f ms", each))
         check(each < 400, "a whole screen with marks is drawn at full size in well under half a second")
+        // An arrow costs what it covers, not what the picture measures.
+        var large = Shot(mode: .screen, width: 5120, height: 2880, scale: 2)
+        large.marks = (0..<12).map { Mark(kind: .arrow, a: CGPoint(x: 300 + $0 * 300, y: 400), b: CGPoint(x: 500 + $0 * 290, y: 500 + $0 * 40), weight: $0 % 3 + 1) }
+        var arrows = 0.0
+        _ = Dots.bitmap(size: large.full.size, scale: 1) { context in
+            Render.marks(large, veil: veil, in: context)
+            let start = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<3 { Render.marks(large, veil: veil, in: context) }
+            arrows = (CFAbsoluteTimeGetCurrent() - start) / 3 * 1000
+        }
+        print(String(format: "     twelve arrows on a 5K screen are drawn in %.1f ms", arrows))
+        check(arrows < 100, "arrows on a large screen are drawn without working out the whole screen for each")
         let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 900, height: 600))
         let editor = Editor(shot: shot, picture: picture, veil: veil)
         canvas.editor = editor
