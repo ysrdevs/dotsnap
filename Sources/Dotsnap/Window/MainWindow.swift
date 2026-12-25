@@ -181,7 +181,7 @@ final class Sidebar: FlippedView {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(ActionItem("Copy") { Clipboard.copy(id) })
-        menu.addItem(ActionItem("Save") { _ = Exporter.save(id) })
+        menu.addItem(ActionItem("Save") { Exporter.save(id) })
         menu.addItem(ActionItem("Pin") { PinController.shared.pin(id) })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Delete") { Library.shared.remove(id) })

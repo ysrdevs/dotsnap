@@ -139,10 +139,10 @@ dragged out as a file, and has buttons to copy, save and pin.
 Packing a whole screen takes a good part of a second, so `Capturer` does not wait for it. Everything of a new
 capture is done on the library's one queue, in this order: the clipboard, the history's file, the small copy and the
 corner, the folder. One rule keeps that as safe as doing it on the spot: until a capture is everywhere it goes, the
-next one is not taken, and it is not marked, cropped or saved by hand; whoever wants to waits
-(`Library.settleNew`), and so does quitting (`Capturer.settle`). So the picture as it was taken is never handed out
-once something on it is hidden, and nothing is ever handed out in another order. What the queue leaves for the main
-thread goes through `Handback`, so that whoever waits can do it there and then.
+next one is not taken, and it is not marked or cropped; whoever wants to waits (`Library.settleNew`), and so does
+quitting (`Capturer.settle`). So the picture as it was taken is never handed out once something on it is hidden, and
+nothing is ever handed out in another order. What the queue leaves for the main thread goes through `Handback`, so
+that whoever waits can do it there and then.
 
 The clipboard is emptied the moment a capture is taken and gets the real data once that is packed, never a promise
 of it. Pasting in between gives nothing, and not what was copied before. Whatever the user copies in between stays.
@@ -151,6 +151,13 @@ of it. Pasting in between gives nothing, and not what was copied before. Whateve
 as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has no see-through parts, so what
 was clear becomes white. A drag out of the app is a PNG written into a `Dragged` folder of the app's own,
 which is emptied when the app opens.
+
+Save pressed by hand, in the window, the list, the corner or on a pin, goes through the library's queue too: the
+capture is taken as it is at that moment, and drawn, packed and written after everything asked for before. So
+nothing done to it afterwards changes the file, not even deleting it, two saves never want the same name, and an app
+that quits writes the file first. The window and the corner say `SAVED` once the file is there, the window only while
+that capture is still the one on show. What went wrong there is told wherever the user is by then
+(`Exporter.report`); the list and a pin say nothing either way.
 
 ## Permissions
 
@@ -212,7 +219,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, a capture's way to the clipboard and the
-folder with a slow disk, a full one and an app that quits, all of that and more in sixty orders drawn from fixed
+folder with a slow disk, a full one and an app that quits, saving by hand with the capture changed or gone right
+after, all of that and more in sixty orders drawn from fixed
 seeds, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,

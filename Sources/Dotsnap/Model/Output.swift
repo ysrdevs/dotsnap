@@ -70,19 +70,41 @@ enum Exporter {
         return candidate
     }
 
-    /// Writes a capture into the chosen folder, in the chosen kind of file, and says where it went.
-    static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil) -> Result<URL, Failure> {
-        // A capture that is still to be saved by itself was first, and gets the first name.
-        Library.shared.settleNew()
-        guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return .failure(.nothing) }
+    /// Writes the bytes of a saved file. Checks put a slow or a full disk in its place.
+    nonisolated(unsafe) static var writeFile: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+
+    /// Writes a capture as it is now into the chosen folder, in the chosen kind of file, and says where it went
+    /// once the file is there. It is drawn, packed and written on the library's queue, after everything asked for
+    /// before: one that is still to be saved by itself was first, and gets the first name. Whatever happens to the
+    /// capture from here on, being marked or deleted, changes nothing about the file.
+    static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil, then done: @escaping @MainActor (Result<URL, Failure>) -> Void = { _ in }) {
+        let library = Library.shared
+        guard let shot = library.shot(id), let picture = library.picture(id) else { return done(.failure(.nothing)) }
         let format = format ?? Preferences.shared.format
         let folder = folder ?? Preferences.shared.saveFolder
-        let (result, tried) = write(shot, format, to: folder) { PictureFile.data(image, format: format, scale: shot.scale) }
-        if tried { FolderAccess.noteAsked(folder) }
-        return result
+        library.inBackground { save(shot, picture, as: format, to: folder, then: done) }
     }
 
-    /// Saves a new capture away from the main thread, as it was taken. Says on the main thread how it went.
+    /// What was last said by `report`. For checks.
+    static var reported: String?
+
+    /// Says that a picture was not saved: on the window it was saved from, or by itself when that is closed by now
+    /// or about to go because the app is quitting. A scratch home shows nothing: the words are kept for the checks.
+    static func report(_ failure: Failure, on window: NSWindow? = nil) {
+        reported = failure.localizedDescription
+        guard App.scratchHome == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "The picture was not saved"
+        alert.informativeText = failure.localizedDescription
+        if let window, window.isVisible, !AppDelegate.quitting {
+            alert.beginSheetModal(for: window)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    /// Saves a capture away from the main thread, as it is handed over. Says on the main thread how it went.
     nonisolated static func save(_ shot: Shot, _ picture: CGImage, as format: FileFormat, to folder: URL, then done: @escaping @MainActor (Result<URL, Failure>) -> Void) {
         let (result, tried) = write(shot, format, to: folder) {
             Render.image(shot, picture: picture).flatMap { PictureFile.data($0, format: format, scale: shot.scale) }
@@ -104,7 +126,7 @@ enum Exporter {
         guard let data = pack() else { return (.failure(.nothing), false) }
         let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
         do {
-            try data.write(to: file, options: .atomic)
+            try writeFile(data, file)
             return (.success(file), true)
         } catch {
             if let place = FolderAccess.guarded(folder), !FolderAccess.reachable(place.root) { return (.failure(.notAllowed(place.name)), true) }

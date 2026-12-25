@@ -182,7 +182,7 @@ final class PinController {
         let id = view.id
         let known = Library.shared.shot(id) != nil
         menu.addItem(ActionItem("Copy") { Clipboard.copy(view.picture, scale: Double(CGFloat(view.picture.width) / max(view.natural.width, 1))) })
-        menu.addItem(ActionItem("Save", enabled: known) { _ = Exporter.save(id) })
+        menu.addItem(ActionItem("Save", enabled: known) { Exporter.save(id) })
         menu.addItem(ActionItem("Open in Dotsnap", enabled: known) { MainWindow.shared.edit(id) })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Full Size") { [weak self] in self?.zoom(view, to: 1) })
@@ -239,6 +239,8 @@ final class CornerCard: FlippedView {
     var onHover: (Bool) -> Void = { _ in }
     var onDrag: (NSEvent) -> Void = { _ in }
     private var hovering = false { didSet { refresh(); onHover(hovering) } }
+    /// Save was pressed: the buttons are gone from then on, so a second click does not save it twice.
+    private var saving = false { didSet { refresh() } }
     private var tracking: NSTrackingArea?
     private var down: CGPoint?
 
@@ -282,7 +284,13 @@ final class CornerCard: FlippedView {
         }
         save.action = { [weak self] in
             guard let self else { return }
-            if case .success = Exporter.save(self.id) { self.say("SAVED") } else { self.say("NOT SAVED") }
+            self.saving = true
+            Exporter.save(self.id) { [weak self] result in
+                guard case .failure(let failure) = result else { self?.say("SAVED"); return }
+                self?.say("NOT SAVED")
+                // The card may have gone while the file was being written.
+                if self?.window == nil || AppDelegate.quitting { Exporter.report(failure) }
+            }
         }
         pin.action = { [weak self] in
             guard let self else { return }
@@ -312,7 +320,7 @@ final class CornerCard: FlippedView {
     private func refresh() {
         let lit = hovering || !said.isEmpty
         withoutAnimation { shade.isHidden = !lit }
-        for button in [copy, save, pin] { button.isHidden = !hovering || !said.isEmpty }
+        for button in [copy, save, pin] { button.isHidden = !hovering || saving || !said.isEmpty }
         close.isHidden = !hovering
         word.isHidden = said.isEmpty
     }

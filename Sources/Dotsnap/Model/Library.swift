@@ -32,7 +32,7 @@ final class Library {
     /// How many captures have no file yet. For checks.
     var waiting: Int { unwritten.count }
     /// The new capture that is not yet everywhere it goes: the clipboard, its file here, the folder. There is
-    /// never more than one, and it is not marked, cropped or saved by hand before it is.
+    /// never more than one, and it is not marked or cropped before it is.
     var underway: String?
     /// Writes a capture's picture. Checks put a slow or a full disk in its place.
     var writeFile: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
