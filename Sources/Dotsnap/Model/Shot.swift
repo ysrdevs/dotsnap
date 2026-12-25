@@ -115,17 +115,42 @@ struct Shot: Codable, Equatable, Identifiable {
 
 enum ShotWords {
     /// When a capture was taken, the way a list says it: "Today 14:03", "Yesterday 09:12", "3 Dec 18:40".
+    @MainActor
     static func when(_ date: Date, now: Date = Date()) -> String {
         let calendar = Calendar.current
-        let time = DateFormatter()
-        time.dateFormat = "HH:mm"
+        let (time, day) = formatters()
         if calendar.isDate(date, inSameDayAs: now) { return "Today \(time.string(from: date))" }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
             return "Yesterday \(time.string(from: date))"
         }
+        return "\(day.string(from: date)) \(time.string(from: date))"
+    }
+
+    /// Making a formatter takes far longer than using one, and a list needs its words again after every change.
+    @MainActor private static var made: (time: DateFormatter, day: DateFormatter, locale: Locale, zone: TimeZone)?
+    /// How often they were made. For checks.
+    @MainActor private(set) static var timesMade = 0
+    /// A formatter keeps to the settings it was made under. macOS says when the language, the region or the
+    /// 12 or 24 hours are changed, and when the time zone is.
+    @MainActor private static let watching: Void = {
+        for name in [NSLocale.currentLocaleDidChangeNotification, .NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                if Thread.isMainThread { MainActor.assumeIsolated { made = nil } } else { DispatchQueue.main.async { made = nil } }
+            }
+        }
+    }()
+
+    @MainActor private static func formatters() -> (time: DateFormatter, day: DateFormatter) {
+        _ = watching
+        let locale = Locale.current, zone = NSTimeZone.default
+        if let made, made.locale == locale, made.zone == zone { return (made.time, made.day) }
+        let time = DateFormatter()
+        time.dateFormat = "HH:mm"
         let day = DateFormatter()
         day.dateFormat = "d MMM"
-        return "\(day.string(from: date)) \(time.string(from: date))"
+        made = (time, day, locale, zone)
+        timesMade += 1
+        return (time, day)
     }
 
     /// The name a saved file gets, like macOS's own: "Dotsnap 2026-12-06 at 14.03.22".
