@@ -1,5 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
+import IOSurface
+import Metal
 
 /// The checks of everything but updates, on a made-up Mac: `Dotsnap --self-test core`, with DOTSNAP_HOME set.
 ///
@@ -93,6 +95,7 @@ enum CoreSelfTest {
         editorModel()
         canvas()
         await closer()
+        await surfaces()
         pins()
         await card()
         windowAndSettings()
@@ -1063,6 +1066,213 @@ enum CoreSelfTest {
         library.remove(large.id)
         library.remove(shot.id)
         main.root.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: What the picture is drawn into
+
+    private static func surfaces() async {
+        let library = Library.shared
+        let main = MainWindow.shared
+        let pane = main.root.editor
+        let canvas = pane.canvas
+        let pool = canvas.surfaces
+        let shot = library.add(MadeUpScreen().whole(), mode: .screen, source: "Surfaces", scale: 2)
+        main.edit(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+        guard let editor = pane.editor, editor.shot.id == shot.id else { check(false, "a capture is open to be drawn into surfaces"); return }
+        canvas.redraw()
+        CATransaction.flush()
+        let handed = canvas.handed as? IOSurface
+        let tag = handed.flatMap { IOSurfaceCopyValue($0, kIOSurfaceColorSpace) }
+        check(handed != nil && handed === pool.latest && tag.flatMap { CGColorSpace(propertyListPlist: $0 as CFTypeRef) }?.name == CGColorSpace.sRGB, "the picture is handed over as a surface that says it is in sRGB")
+
+        // To the byte what a picture of the same drawing holds, which is also what is shown without surfaces.
+        func same(_ what: String) {
+            canvas.redraw()
+            let surface = canvas.handed as? IOSurface, bytes = canvas.drawnImage?.bytes()
+            pool.refuses = true
+            canvas.redraw()
+            let plain = canvas.handed as? IOSurface == nil, other = canvas.drawnImage?.bytes()
+            pool.refuses = false
+            check(surface != nil && plain && bytes != nil && bytes == other, "\(what): a surface holds to the byte what a picture handed over does")
+        }
+        let full = editor.shot.full
+        for (kind, style) in Mark.Kind.allCases.map({ ($0, Mark.HideStyle.pixelate) }) + [(Mark.Kind.hide, Mark.HideStyle.blur)] {
+            var ids: [String] = []
+            for weight in 1...3 {
+                let x = full.width * (0.1 + 0.25 * Double(weight - 1)) + 0.4
+                var mark = Mark(kind: kind, a: CGPoint(x: x, y: full.height * 0.2), b: CGPoint(x: x + full.width * 0.2, y: full.height * 0.7 + 0.3), ink: Ink.allCases[weight], weight: weight, number: weight * 6)
+                mark.style = style
+                if kind == .text { mark.text = "Look here" }
+                editor.add(mark)
+                editor.selected = mark.id
+                ids.append(mark.id)
+            }
+            same(kind == .hide ? "\(kind.rawValue), \(style.rawValue)" : kind.rawValue)
+            ids.dropFirst().dropLast().forEach(editor.remove)
+        }
+        canvas.scroll(by: 30, precise: true, at: CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY))
+        check(canvas.isHurried, "the size is changing")
+        same("in a hurry")
+        canvas.finishDrawing()
+        same("larger than fits")
+        canvas.setZoom(4)
+        canvas.finishDrawing()
+        canvas.pan(by: CGSize(width: 33, height: -21))
+        same("at eight times, moved")
+        canvas.showAll()
+        canvas.finishDrawing()
+        editor.tool = .crop
+        editor.cropDraft = full.insetBy(dx: 200, dy: 150)
+        same("while cropping")
+        editor.tool = .select
+
+        // A capture with clear parts, drawn into surfaces that have all held marks where it is clear.
+        let clear = Dots.bitmap(size: CGSize(width: 800, height: 600), scale: 1) { context in
+            context.setFillColor(RGB(0x3355AA).cg(0.5))
+            context.fillEllipse(in: CGRect(x: 100, y: 100, width: 500, height: 400))
+        }!
+        let round = library.add(clear, mode: .window, source: "Surfaces", scale: 2)
+        main.edit(round.id)
+        if let editor = pane.editor, editor.shot.id == round.id {
+            editor.add(Mark(kind: .highlight, a: .zero, b: CGPoint(x: 800, y: 600), ink: .yellow))
+            for _ in 0..<5 { canvas.redraw(); CATransaction.flush(); await wait(0.03) }
+            let used = pool.spares
+            for mark in editor.shot.marks { editor.remove(mark.id) }
+            check(used.contains { $0 === pool.latest } && canvas.drawnImage?.pixel(2, 2)?.a == 0, "nothing of what a surface held before shows through a capture's clear parts")
+            same("a capture with clear parts")
+        }
+        library.remove(round.id)
+        main.edit(shot.id)
+        guard let editor = pane.editor, editor.shot.id == shot.id else { check(false, "the capture is open again"); return }
+
+        // A picture taken of the view, as the pictures of the app are, has the surface in it.
+        func seen() -> [UInt8]? { canvas.redraw(); CATransaction.flush(); return Capture.image(of: canvas)?.bytes() }
+        let through = seen()
+        pool.refuses = true
+        let without = seen()
+        pool.refuses = false
+        check(through != nil && through == without, "a picture taken of the view is the same with a surface in it")
+
+        // A surface somebody may still be reading is left alone, however fast the picture changes. Until the
+        // change is sent off nobody can have started to read what was just drawn: if it counts as in use, it
+        // was drawn into while the window server was still reading it.
+        var known: [IOSurface] = [], reading = 0, waiting = 0, drawings = 0
+        canvas.redraw()
+        for step in 0..<160 {
+            CATransaction.begin()
+            for _ in 0...(step % 3 == 0 ? 1 : 0) {
+                let before = pool.latest, seed = before.map(IOSurfaceGetSeed)
+                canvas.redraw()
+                drawings += 1
+                if pool.latest?.isInUse != false { reading += 1 }
+                if pool.latest === before || before.map(IOSurfaceGetSeed) != seed { waiting += 1 }
+                if let now = pool.latest, !known.contains(where: { $0 === now }) { known.append(now) }
+            }
+            CATransaction.commit()
+            if step % 8 == 0 { await wait(0.004) }
+        }
+        check(known.count > 1 && reading == 0 && waiting == 0, "of \(drawings) drawings, none went into a surface that was still being read or waiting to be shown")
+        check(known.count < drawings * 3 / 4 && pool.spares.count < Surfaces.most, "they are used again, and no more than \(Surfaces.most) are kept (\(known.count) made)")
+        // However many drawings one event makes, those replaced are gone at once and do not wait for its end.
+        weak var replaced: IOSurface?
+        autoreleasepool { replaced = pool.latest }
+        for _ in 0..<8 { canvas.redraw() }
+        pool.rest()
+        known = []
+        check(replaced == nil, "what is no longer kept is let go of within the same event")
+        CATransaction.begin()
+        canvas.redraw()
+        let first = pool.latest, seed = first.map(IOSurfaceGetSeed)
+        for _ in 0..<6 { canvas.redraw() }
+        check(first != nil && first.map(IOSurfaceGetSeed) == seed && !pool.spares.contains { $0 === first }, "one that was never seen on its way is not drawn into again")
+        CATransaction.commit()
+        CATransaction.flush()
+        for _ in 0..<4 { canvas.redraw(); CATransaction.flush(); await wait(0.03) }
+        let held = pool.spares
+        held.forEach { IOSurfaceIncrementUseCount($0) }
+        let seeds = held.map(IOSurfaceGetSeed)
+        for _ in 0..<6 { canvas.redraw(); CATransaction.flush() }
+        check(!held.isEmpty && held.map(IOSurfaceGetSeed) == seeds, "one that something else is reading is passed over for as long as it reads")
+        held.forEach { IOSurfaceDecrementUseCount($0) }
+
+        // What is drawn into again is shown as it is now, and not as it was.
+        let mark = editor.newMark(.box, at: CGPoint(x: 300, y: 300))
+        editor.add(mark)
+        var stale = 0
+        for step in 1...6 {
+            var next = mark
+            next.b = CGPoint(x: 300 + step * 90, y: 300 + step * 60)
+            editor.update(next)
+            let shown = seen()
+            pool.refuses = true
+            if shown != seen() { stale += 1 }
+            pool.refuses = false
+        }
+        check(stale == 0, "a mark being dragged is shown where it is at every step")
+
+        // The colours it comes out in, on the two kinds of screen a Mac has.
+        if let surface = pool.latest ?? { canvas.redraw(); return pool.latest }(), let image = Surfaces.image(surface) {
+            for (name, space) in [("an sRGB", CGColorSpace.sRGB), ("a P3", CGColorSpace.displayP3)] {
+                let a = composed(image, space), b = composed(surface, space)
+                let apart = a.count == b.count ? zip(a, b).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) } : 255
+                check(a.contains { $0 > 60 } && apart <= 2, "on \(name) screen its colours are those of a picture handed over (\(apart) of 255 apart at most)")
+            }
+        }
+
+        // Let go of with the size, the window and the capture.
+        for _ in 0..<3 { canvas.redraw(); CATransaction.flush(); await wait(0.03) }
+        check(!pool.spares.isEmpty, "while the picture is worked on there is a surface to spare")
+        canvas.setZoom(canvas.zoom * 1.1)
+        check(pool.latest != nil && pool.spares.isEmpty, "another size lets go of those of the last")
+        canvas.showAll()
+        canvas.finishDrawing()
+        for _ in 0..<3 { canvas.redraw(); CATransaction.flush(); await wait(0.03) }
+        main.show(.settings)
+        check(pool.latest != nil && pool.spares.isEmpty, "with the settings in front only the one on show is kept")
+        main.show(.capture)
+        for _ in 0..<3 { canvas.redraw(); CATransaction.flush(); await wait(0.03) }
+        let open = canvas.drawnImage?.bytes()
+        main.close()
+        let closed = await until { pool.spares.isEmpty }
+        canvas.redraw()
+        CATransaction.flush()
+        canvas.redraw()
+        check(closed && pool.spares.isEmpty && canvas.handed != nil, "with the window closed too, whatever is drawn")
+        main.show(.capture)
+        check(open != nil && canvas.drawnImage?.bytes() == open, "and the window opens again with its picture")
+        let kept = canvas.editor
+        canvas.editor = nil
+        check(pool.latest == nil && pool.spares.isEmpty && canvas.handed == nil, "with no capture there are none")
+        canvas.editor = kept
+        library.remove(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+    }
+
+    /// What Core Animation makes of something handed to a layer, on a screen with the colours of `space`.
+    private static func composed(_ contents: Any, _ space: CFString) -> [UInt8] {
+        let size = (contents as? IOSurface).map { ($0.width, $0.height) } ?? ((contents as! CGImage).width, (contents as! CGImage).height)
+        let about = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: size.0, height: size.1, mipmapped: false)
+        about.usage = [.renderTarget, .shaderRead]
+        about.storageMode = .shared
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(), let texture = device.makeTexture(descriptor: about), let colours = CGColorSpace(name: space) else { return [] }
+        let renderer = CARenderer(mtlTexture: texture, options: [kCARendererColorSpace: colours, kCARendererMetalCommandQueue: queue])
+        let layer = CALayer.plain()
+        layer.frame = CGRect(x: 0, y: 0, width: size.0, height: size.1)
+        layer.contents = contents
+        renderer.layer = layer
+        renderer.bounds = layer.frame
+        CATransaction.flush()
+        renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+        renderer.addUpdate(renderer.bounds)
+        renderer.render()
+        renderer.endFrame()
+        let done = queue.makeCommandBuffer()
+        done?.commit()
+        done?.waitUntilCompleted()
+        var bytes = [UInt8](repeating: 0, count: size.0 * size.1 * 4)
+        texture.getBytes(&bytes, bytesPerRow: size.0 * 4, from: MTLRegionMake2D(0, 0, size.0, size.1), mipmapLevel: 0)
+        return bytes
     }
 
     // MARK: Pins and the corner

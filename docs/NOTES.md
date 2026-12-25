@@ -118,6 +118,14 @@ is drawn in a hurry: from the nearest of the halves, quarters and eighths made i
 opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last change it is
 drawn once more at its best (`finishDrawing`). A window being resized does the same. Moving never hurries.
 
+What is on show is drawn into a surface (`Surfaces`), memory the window server reads where it is, tagged as
+sRGB so that the graphics chip turns it into the screen's colours. A `CGImage` handed to a layer is copied and
+turned on the main thread instead, all of it for every step of a drag. Up to three surfaces take turns. One is
+drawn into again only after macOS was seen to count it as in use and then as let go, so nothing on the screen,
+or on its way there, is ever drawn into; with none free a new one is made. The spare ones go with the size, the
+window or the capture. Where a surface cannot be had the layer gets a `CGImage`. Only the canvas works this way:
+files, the clipboard, pins and small pictures are bitmaps as before.
+
 ## Pins and the corner
 
 A pinned picture is a borderless, non-activating panel at the floating level that joins every desktop
@@ -197,9 +205,9 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
-made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
-what happens without permission, how long
-drawing takes, and at the end that nothing was asked of macOS.
+made-up pointer and the surfaces it is drawn into, pins, the corner card, the window and settings, the welcome
+page and its two permissions, what happens without permission, how long drawing takes, and at the end that
+nothing was asked of macOS.
 
 `update` covers versions, GitHub's answer, the notes, the update window's states, and an install on a copy in a
 scratch folder; with `DOTSNAP_UPDATE_TEST_IMAGE=<a released .dmg>` it also installs that image under the real

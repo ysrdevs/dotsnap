@@ -7,15 +7,26 @@ import AppKit
 enum Dots {
     /// A bitmap of `size` points at `scale`, drawn by `body` with the origin at the top left.
     static func bitmap(size: CGSize, scale: CGFloat, _ body: (CGContext) -> Void) -> CGImage? {
-        let width = max(Int((size.width * scale).rounded(.up)), 1)
-        let height = max(Int((size.height * scale).rounded(.up)), 1)
+        let (width, height) = pixels(size, scale: scale)
+        guard let context = context(width: width, height: height, scale: scale) else { return nil }
+        body(context)
+        return context.makeImage()
+    }
+
+    /// How many pixels a bitmap of `size` points at `scale` has.
+    static func pixels(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+        (max(Int((size.width * scale).rounded(.up)), 1), max(Int((size.height * scale).rounded(.up)), 1))
+    }
+
+    /// What every bitmap is drawn in: sRGB, counted in points from the top left. In memory of its own, or in
+    /// `memory` with rows of `bytesPerRow`.
+    static func context(width: Int, height: Int, scale: CGFloat, memory: UnsafeMutableRawPointer? = nil, bytesPerRow: Int = 0) -> CGContext? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let context = CGContext(data: memory, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: scale, y: -scale)
-        body(context)
-        return context.makeImage()
+        return context
     }
 
     /// One dot of a grid: a disc where there are pixels enough for one, a square pixel where there are not.

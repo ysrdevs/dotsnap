@@ -31,6 +31,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
 
     private let field = CALayer.plain()
     private let sheet = CALayer.plain()
+    /// What the picture is drawn into, over and over, for the window server to read from.
+    let surfaces = Surfaces()
     private var fieldKey = ""
     /// The untouched picture as it lies in the part of the view it is shown in, at the size on show. Made
     /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
@@ -83,6 +85,10 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         layer?.addSublayer(sheet)
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.redraw() }
+        }
+        // With the window closed only what it opens with is kept, once whatever closing it draws is drawn.
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { if self?.window?.isVisible == false { self?.surfaces.rest() } }
         }
     }
 
@@ -201,12 +207,14 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
 
     /// For checks: where the drawn picture lies in the view, and how many pixels were drawn for it.
     var drawn: (frame: CGRect, pixels: CGSize) {
-        let image = sheet.contents.map { $0 as! CGImage }
+        let image = drawnImage
         return (sheet.isHidden ? .zero : sheet.frame, CGSize(width: image?.width ?? 0, height: image?.height ?? 0))
     }
 
     /// For checks: the picture as it was last drawn, and a way to have it drawn from nothing.
-    var drawnImage: CGImage? { sheet.contents.map { $0 as! CGImage } }
+    var drawnImage: CGImage? { sheet.contents.flatMap { ($0 as? IOSurface).map(Surfaces.image) ?? ($0 as! CGImage) } }
+    /// For checks: what the layer was handed.
+    var handed: Any? { sheet.contents }
     func forgetGround() { ground = nil }
 
     /// Keeps the middle where the edges let it be, so that moving back starts at once.
@@ -361,6 +369,11 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         report()
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        surfaces.rest()
+    }
+
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
         finishDrawing()
@@ -380,7 +393,11 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// and the crop frame.
     func redraw() {
         guard let editor, bounds.width > 0 else {
-            withoutAnimation { sheet.isHidden = true }
+            withoutAnimation {
+                sheet.isHidden = true
+                sheet.contents = nil
+            }
+            surfaces.letGo()
             return
         }
         let scale = dotScale
@@ -462,7 +479,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         if cropping { shot.crop = nil }
         let accent = Look.accent
         let still = hurried ? nil : ground?.image
-        let image = Dots.bitmap(size: seen.size, scale: drawScale) { context in
+        func paint(_ context: CGContext) {
             // The dots of the well show through a capture's clear parts, such as round window corners.
             if let still {
                 context.interpolationQuality = .none
@@ -530,14 +547,20 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 context.restoreGState()
             }
         }
-        withoutAnimation {
-            sheet.isHidden = false
-            sheet.frame = seen
-            // The line round the picture is its edge: with an edge out of view there is none to draw.
-            sheet.borderWidth = seen == frame ? 1 : 0
-            sheet.contentsScale = drawScale
-            sheet.contents = image
+        // In a pool of its own: what was on show is let go of here and now, however often one event draws.
+        autoreleasepool {
+            // Where no surface can be had the layer is handed a picture to copy, which is slower and looks the same.
+            let image: Any? = surfaces.bitmap(size: seen.size, scale: drawScale, paint) ?? Dots.bitmap(size: seen.size, scale: drawScale, paint)
+            withoutAnimation {
+                sheet.isHidden = false
+                sheet.frame = seen
+                // The line round the picture is its edge: with an edge out of view there is none to draw.
+                sheet.borderWidth = seen == frame ? 1 : 0
+                sheet.contentsScale = drawScale
+                sheet.contents = image
+            }
         }
+        if window?.isVisible != true { surfaces.rest() }
     }
 
     // MARK: The pointer
