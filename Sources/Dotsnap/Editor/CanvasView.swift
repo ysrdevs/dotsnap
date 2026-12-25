@@ -281,6 +281,22 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         }
     }
 
+    /// Nobody looks: the smaller copies are let go. What is drawn stays, and drawing marks needs no more.
+    func rest() {
+        finishDrawing()
+        halves = []
+        halvesFor = ""
+        if editor == nil { withoutAnimation { sheet.contents = nil } }
+    }
+
+    /// Takes the same picture of the open capture from another place.
+    func take(_ picture: CGImage, for id: String) {
+        if editor?.shot.id == id { editor?.take(picture) }
+    }
+
+    /// Somebody is about to look: the smaller copies are made again, and with them the picture is unpacked.
+    func wake() { prepareHalves() }
+
     /// Tells whoever shows the size, when it is another than was last told.
     private func report() {
         let now = "\(isZoomed)|\(percent)"

@@ -3,7 +3,7 @@ import CoreImage
 
 /// The versions of a picture that hidden parts are cut from, each made once and kept while the picture is open.
 final class Veil {
-    let picture: CGImage
+    private(set) var picture: CGImage
     private var pixelated: [Int: CGImage] = [:]
     private var blurred: [Int: CGImage] = [:]
     private static let filters = CIContext(options: [.cacheIntermediates: false])
@@ -11,6 +11,9 @@ final class Veil {
     init(_ picture: CGImage) {
         self.picture = picture
     }
+
+    /// Takes the same picture from another place. What was made of it is as good as before.
+    func take(_ picture: CGImage) { self.picture = picture }
 
     /// The picture as blocks of `block` pixels: a small picture with one pixel for each block, to be drawn
     /// back large without smoothing. Every block is the average of what it covers.
@@ -360,6 +363,28 @@ struct Pixel: Equatable {
 }
 
 extension CGImage {
+    /// Whether this is the same picture as another, to the last pixel as everything is drawn. It is looked at
+    /// a strip at a time, so that it takes little room.
+    func isSame(as other: CGImage) -> Bool {
+        guard width == other.width, height == other.height, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        let rows = min(256, height), row = width * 4
+        func strip() -> CGContext? {
+            let context = CGContext(data: nil, width: width, height: rows, bitsPerComponent: 8, bytesPerRow: row, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            context?.setBlendMode(.copy)
+            context?.interpolationQuality = .none
+            return context
+        }
+        guard let one = strip(), let two = strip(), let a = one.data, let b = two.data else { return false }
+        for y in stride(from: 0, to: height, by: rows) {
+            let place = CGRect(x: 0, y: -y, width: width, height: height)
+            one.draw(self, in: place)
+            two.draw(other, in: place)
+            // Above the last strip there is nothing: what the one before left there is the same in both.
+            guard memcmp(a, b, rows * row) == 0 else { return false }
+        }
+        return true
+    }
+
     /// The picture's pixels as plain sRGB bytes, four to a pixel, from the top row down.
     func bytes() -> [UInt8]? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
