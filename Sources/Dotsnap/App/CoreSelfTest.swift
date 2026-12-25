@@ -93,6 +93,7 @@ enum CoreSelfTest {
         editorModel()
         canvas()
         await closer()
+        await steps()
         pins()
         await card()
         windowAndSettings()
@@ -1062,6 +1063,182 @@ enum CoreSelfTest {
         canvas.showAll()
         library.remove(large.id)
         library.remove(shot.id)
+        main.root.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: One step to another size
+
+    /// A step by key, menu, button or double tap waits for no rest, scrolling does, and whatever is done while
+    /// the best picture is worked out in the background, it is what drawing it from nothing gives.
+    private static func steps() async {
+        let library = Library.shared, main = MainWindow.shared, pane = main.root.editor, canvas = pane.canvas
+        // Uneven all over and clear at its corners, so that a place that is a pixel out shows.
+        func uneven(_ seed: Int) -> CGImage {
+            Dots.bitmap(size: CGSize(width: 3600, height: 2200), scale: 1) { context in
+                context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 3600, height: 2200), cornerWidth: 90, cornerHeight: 90, transform: nil))
+                context.clip()
+                for row in 0..<96 { for column in 0..<117 {
+                    context.setFillColor(RGB(UInt32((row * 7919 + column * 104_729 + seed) & 0xFFFFFF)).cg())
+                    context.fill(CGRect(x: column * 31, y: row * 23, width: 31, height: 23))
+                } }
+            }!
+        }
+        func bytes() -> Data? { canvas.drawnImage?.dataProvider?.data as Data? }
+        /// Whether what is on show is what is drawn at its best with nothing kept.
+        func isTrue() -> Bool {
+            guard !canvas.isHurried else { return false }
+            let shown = bytes()
+            canvas.forgetGround()
+            canvas.redraw()
+            return shown != nil && shown == bytes()
+        }
+        /// Whether the best picture is being worked out, with nothing waited for.
+        func isMaking() -> Bool { canvas.isHurried && !canvas.isWaitingForRest }
+        func rested() async -> Bool { await until { !canvas.isHurried } }
+        /// At its best at a size, with nothing kept of any other.
+        func start(_ zoom: CGFloat) {
+            canvas.setZoom(zoom)
+            canvas.finishDrawing()
+            canvas.forgetGround()
+        }
+        /// What is being made is made by now, and has not been heard of: that comes when this thread is free.
+        func made() { CanvasView.background.waitUntilAllOperationsAreFinished() }
+
+        let first = library.add(uneven(1), mode: .screen, source: "Steps", scale: 2)
+        let second = library.add(uneven(9_999), mode: .screen, source: "Steps", scale: 2)
+        main.edit(first.id)
+        main.root.layoutSubtreeIfNeeded()
+        guard let editor = pane.editor, editor.shot.id == first.id else { check(false, "a capture is open to step closer to"); return }
+        editor.tool = .select
+        editor.add(Mark(kind: .arrow, a: CGPoint(x: 1500, y: 900), b: CGPoint(x: 2100, y: 1300)))
+        let fit = canvas.fit, centre = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+        func menu(_ title: String) { (AppDelegate.captureItems().first { $0.title == title } as? ActionItem)?.fire() }
+        let all: [(String, CGFloat, () -> Void)] = [
+            ("Command and plus", fit, { canvas.key("+", code: 24, modifiers: .command) }),
+            ("Command and plus close up", 1.4, { canvas.key("+", code: 24, modifiers: .command) }),
+            ("Command and minus", 0.6, { canvas.key("-", code: 27, modifiers: .command) }),
+            ("Command and 9", 0.6, { canvas.key("9", code: 25, modifiers: .command) }),
+            ("Zoom In of the menu", fit, { menu("Zoom In") }),
+            ("Zoom Out of the menu", 0.6, { menu("Zoom Out") }),
+            ("Actual Size", 0.8, { menu("Actual Size") }),
+            ("Zoom to Fit", 0.6, { menu("Zoom to Fit") }),
+            ("the button with the size", 0.6, { pane.zoomed.action?() }),
+            ("a double tap", fit, { canvas.doubleTap(at: CGPoint(x: 200, y: 150)) }),
+            ("a double tap back", 0.6, { canvas.doubleTap(at: CGPoint(x: 200, y: 150)) }),
+        ]
+        for (name, from, act) in all {
+            start(from)
+            act()
+            let fast = canvas.drawn
+            check(isMaking() && canvas.zoom != from, "\(name): the best picture is begun at once, and a fast one is there meanwhile")
+            let done = await rested()
+            check(done && canvas.drawn.frame == fast.frame && canvas.drawn.pixels.width >= fast.pixels.width && isTrue(), "and takes its place, to the byte what drawing it from nothing gives")
+        }
+
+        // Many changes in a row are given a moment to rest.
+        start(fit)
+        canvas.scroll(by: 40, precise: true, at: centre)
+        check(canvas.isHurried && canvas.isWaitingForRest, "scrolling waits for the size to rest before the best picture is begun")
+        var done = await rested()
+        check(done && isTrue(), "and then it is the same as without the background")
+        start(1)
+        CanvasView.background.isSuspended = true
+        canvas.key("+", code: 24, modifiers: .command)
+        var one = isMaking()
+        for _ in 0..<2 {
+            canvas.key("+", code: 24, modifiers: .command)
+            one = one && canvas.isHurried && canvas.isWaitingForRest
+        }
+        let wanted = CanvasView.background.operations.filter { !$0.isCancelled }.count
+        CanvasView.background.isSuspended = false
+        check(one && wanted == 0, "of steps that come faster than they are worked out only the first begins at once, and what it began is let go of")
+        // A key held down says so, however quickly each of its steps could be worked out.
+        let asked = CanvasView.isRepeating
+        check(!asked(), "nothing is taken for a held key where no key is")
+        CanvasView.isRepeating = { true }
+        start(1)
+        canvas.key("+", code: 24, modifiers: .command)
+        let held = canvas.isHurried && canvas.isWaitingForRest
+        CanvasView.isRepeating = asked
+        done = await rested()
+        check(held && done && isTrue(), "the steps of a key held down wait for the size to rest, and end at its best")
+        // At either end the key goes on repeating and changes nothing.
+        let last = canvas.zoom
+        while canvas.zoom < canvas.most { canvas.key("+", code: 24, modifiers: .command) }
+        canvas.restNow()
+        let going = isMaking()
+        for _ in 0..<5 { canvas.key("+", code: 24, modifiers: .command) }
+        check(going && isMaking() && canvas.zoom > last, "a key still held at the closest look does not put the best picture off")
+        done = await rested()
+        check(done && isTrue(), "and it ends at its best")
+        // However often the size rests for a moment, no more than one picture is waited for.
+        CanvasView.background.isSuspended = true
+        for step in 0..<12 {
+            canvas.setZoom(1.1 + CGFloat(step) * 0.05)
+            canvas.restNow()
+        }
+        let left = CanvasView.background.operations.filter { !$0.isCancelled }.count
+        CanvasView.background.isSuspended = false
+        check(left == 1 && CanvasView.background.maxConcurrentOperationCount == 2, "sizes that were passed over are not worked out one after another")
+        done = await rested()
+        check(done && isTrue(), "and the last of them ends at its best")
+
+        // Something else is done when the best picture is made and not yet there.
+        for change in ["size", "crop", "mark", "window", "capture", "move", "step"] {
+            start(1)
+            canvas.key("+", code: 24, modifiers: .command)
+            made()
+            let frame = main.window.frame
+            switch change {
+            case "size":
+                canvas.scroll(by: -30, precise: true, at: centre)
+            case "crop":
+                editor.tool = .crop
+                editor.cropDraft = CGRect(x: 211, y: 133, width: 3301, height: 2007)
+                editor.applyCrop()
+            case "mark": editor.add(Mark(kind: .box, a: CGPoint(x: 1300, y: 700), b: CGPoint(x: 2300, y: 1500)))
+            case "window":
+                main.window.setFrame(CGRect(origin: frame.origin, size: CGSize(width: frame.width - 90, height: frame.height - 70)), display: true)
+                main.root.layoutSubtreeIfNeeded()
+            case "capture":
+                main.edit(second.id)
+                check(!canvas.isHurried && !canvas.isWaitingForRest, "another capture waits for nothing of the last one")
+                canvas.setZoom(1.5)
+            case "move":
+                canvas.pan(by: CGSize(width: -31, height: -17))
+                check(!canvas.isHurried, "moved before the best picture is there, it is drawn at its best at once")
+            default: canvas.key("+", code: 24, modifiers: .command)
+            }
+            if change == "size" || change == "step" {
+                // The one that was made is heard of now.
+                await withCheckedContinuation { heard in DispatchQueue.main.async { heard.resume() } }
+                check(canvas.isHurried && canvas.isWaitingForRest, "one that comes too late is not taken for the one that is wanted")
+            }
+            done = await rested()
+            check(done && isTrue(), "with another \(change) meanwhile, it is the new one that is shown at its best")
+            main.window.setFrame(frame, display: true)
+            main.root.layoutSubtreeIfNeeded()
+            if change == "capture" { main.edit(first.id); main.root.layoutSubtreeIfNeeded() }
+        }
+
+        // There and back again before it was worked out: what was there before is there still.
+        canvas.setZoom(1)
+        canvas.finishDrawing()
+        canvas.key("+", code: 24, modifiers: .command)
+        canvas.key("-", code: 27, modifiers: .command)
+        canvas.restNow()
+        check(canvas.zoom == 1 && !canvas.isHurried && isTrue(), "back at the size it was at, nothing is worked out again")
+
+        // Closed while it is being worked out: the fast one is not what is left.
+        start(fit)
+        canvas.key("+", code: 24, modifiers: .command)
+        main.close()
+        done = await rested()
+        check(done && isTrue(), "a window closed too soon is left with the picture at its best")
+        main.show(.capture)
+        canvas.showAll()
+        library.remove(first.id)
+        library.remove(second.id)
         main.root.layoutSubtreeIfNeeded()
     }
 

@@ -115,8 +115,15 @@ squares.
 
 Working out a whole screen at a new size takes longer than a frame. So while the size is changing the picture
 is drawn in a hurry: from the nearest of the halves, quarters and eighths made in the background when a capture
-opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last change it is
-drawn once more at its best (`finishDrawing`). A window being resized does the same. Moving never hurries.
+opens (`halves`), and on a Retina screen at half as many pixels each way. A moment after the last change the
+size has rested (`restNow`): the picture at its best is laid out in the background, and takes the fast one's
+place when it is there (`finishDrawing`). A window being resized does the same. Moving never hurries.
+
+A step by `⌘+`, `⌘−`, `⌘9`, the menu, the size under the picture or a double tap is over as soon as it is made,
+so nothing is waited for: the best picture is begun at once (`step`). The steps of a key held down, and one that
+comes before the best picture for the last is there, are some of many, and those rest like a pinch. Whatever
+changes the size lets go of what was being laid out for the last one, so no more than two are ever worked out at
+a time and only the last is shown.
 
 ## Pins and the corner
 
@@ -197,7 +204,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
-made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
+made-up pointer, steps of zoom changed again while the best picture is worked out,
+pins, the corner card, the window and settings, the welcome page and its two permissions,
 what happens without permission, how long
 drawing takes, and at the end that nothing was asked of macOS.
 

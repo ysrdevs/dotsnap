@@ -15,6 +15,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 chosenZoom = nil
                 middle = nil
                 hurried = false
+                stopFinishing()
                 prepareHalves()
             }
             editor?.changed = { [weak self] in self?.editorChanged() }
@@ -64,6 +65,17 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// more at its best.
     private var hurried = false
     private var finish: DispatchWorkItem?
+    /// The untouched picture being laid out in the background for the size on show. Let go of as soon as the size
+    /// changes again: what it makes after that goes nowhere.
+    private var making: Operation?
+    /// Two at a time, so that the size that was stopped at need not wait for one that was passed over. No more
+    /// than that ever come together: one that is let go of before its turn is never begun.
+    static let background: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private var typing: (field: NSTextField, mark: Mark, isNew: Bool)?
 
     static let margin: CGFloat = 28
@@ -178,12 +190,29 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     }
 
     /// One step larger or smaller, about the middle of the view.
-    func zoomIn() { setZoom(zoom * 1.5) }
-    func zoomOut() { setZoom(zoom / 1.5) }
+    func zoomIn() { step(to: zoom * 1.5) }
+    func zoomOut() { step(to: zoom / 1.5) }
     /// All of the picture again.
-    func showAll() { setZoom(fit) }
+    func showAll() { step(to: fit) }
     /// A pixel of the picture on a pixel of the screen it came from.
-    func showLifeSize(around anchor: CGPoint? = nil) { setZoom(1 / (editor?.scale ?? 1), around: anchor) }
+    func showLifeSize(around anchor: CGPoint? = nil) { step(to: 1 / (editor?.scale ?? 1), around: anchor) }
+
+    /// Another size in one step, by a key, the menu, a button or a double tap. It is over as soon as it is made,
+    /// so nothing is waited for: the best picture is begun at once. A step of a key held down, or one that comes
+    /// before the best picture for the last is there, is one of many: the last of them rests a moment as a pinch
+    /// does.
+    private func step(to size: CGFloat, around anchor: CGPoint? = nil) {
+        let isAlone = !hurried && !Self.isRepeating()
+        setZoom(size, around: anchor)
+        if isAlone { restNow() }
+    }
+
+    /// Whether what is being done is done by a key held down. The menu's keys come without their event, so the
+    /// app is asked. A check says so itself.
+    static var isRepeating: () -> Bool = {
+        guard let event = NSApp.currentEvent, event.type == .keyDown else { return false }
+        return event.isARepeat
+    }
 
     /// Moves the picture by so many points of the view, as far as its edges allow.
     func pan(by delta: CGSize) {
@@ -230,22 +259,68 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// Draws fast from now on, until nothing has changed for a moment.
     private func hurry() {
         hurried = true
-        finish?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.finishDrawing() }
+        stopFinishing()
+        let work = DispatchWorkItem { [weak self] in self?.restNow() }
         finish = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    /// Draws the picture at its best, if the last drawing was a fast one.
-    func finishDrawing() {
+    private func stopFinishing() {
         finish?.cancel()
         finish = nil
+        making?.cancel()
+        making = nil
+    }
+
+    /// The size has rested. The best picture is worked out in the background, and the fast one stays on show
+    /// until it is there.
+    func restNow() {
+        guard hurried else { return }
+        stopFinishing()
+        layGround()
+    }
+
+    /// Lays out the untouched picture in the background, to the byte as `redraw` would, and has it drawn from.
+    /// Whatever has become of the view meanwhile, the picture is drawn at its best in the end: if what was made
+    /// does not fit any more, or could not be made, `redraw` makes its own.
+    private func layGround() {
+        let frame = sheetFrame, seen = frame.intersection(bounds), key = sizeKey
+        // Back at the size that was last laid out, it is still there.
+        guard let editor, ground?.key != key, !seen.isNull, seen.width >= 1, seen.height >= 1 else { return finishDrawing() }
+        let scale = dotScale, zoom = zoom, shown = shown
+        let picture = editor.picture, full = editor.shot.full
+        let work = BlockOperation()
+        work.addExecutionBlock { [weak self, weak work] in
+            let made = autoreleasepool {
+                Dots.bitmap(size: seen.size, scale: scale) { context in
+                    Self.lay(picture, full, shown: shown, zoom: zoom, at: frame, seen: seen, Self.isCrisp(zoom * scale) ? .none : .high, in: context)
+                }
+            }
+            DispatchQueue.main.async { [weak self, weak work] in
+                guard let self, let work, self.making === work else { return }
+                if let made, self.sizeKey == key { self.ground = (made, key, frame, seen) }
+                self.finishDrawing()
+            }
+        }
+        making = work
+        Self.background.addOperation(work)
+    }
+
+    /// Draws the picture at its best, if the last drawing was a fast one.
+    func finishDrawing() {
+        stopFinishing()
         guard hurried else { return }
         hurried = false
         redraw()
     }
 
+    /// What a bitmap of the untouched picture is made for: used again only while all of this is the same.
+    private var sizeKey: String { "\(editor?.shot.id ?? "")|\(zoom)|\(dotScale)|\(shown)|\(sheetFrame.size)" }
+
     var isHurried: Bool { hurried }
+    /// For checks: whether the size is given a moment to rest. One in a hurry that is not has its best picture
+    /// being worked out.
+    var isWaitingForRest: Bool { finish != nil }
     /// For checks: how many smaller copies of the picture are ready.
     var halvesReady: Int { halves.count }
 
@@ -321,12 +396,16 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
 
     /// Two fingers tapped twice: closer to where they tapped, or back to the whole picture.
     override func smartMagnify(with event: NSEvent) {
+        doubleTap(at: convert(event.locationInWindow, from: nil))
+    }
+
+    func doubleTap(at point: CGPoint) {
         guard let editor else { return }
         if isZoomed {
             showAll()
         } else {
             let life = 1 / editor.scale
-            setZoom(fit < life * 0.999 ? life : life * 2, around: convert(event.locationInWindow, from: nil))
+            step(to: fit < life * 0.999 ? life : life * 2, around: point)
         }
     }
 
@@ -376,6 +455,23 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         onChange()
     }
 
+    /// Each pixel of the picture as a square of whole pixels of the screen, where it is shown that large: looked
+    /// at closely, a capture shows its pixels and not a blur of them.
+    nonisolated private static func isCrisp(_ ratio: CGFloat) -> Bool {
+        ratio >= 3 || (ratio >= 1.99 && abs(ratio - ratio.rounded()) < 0.01)
+    }
+
+    /// Lays the untouched picture into a bitmap of the part on show.
+    nonisolated private static func lay(_ picture: CGImage, _ full: CGRect, shown: CGRect, zoom: CGFloat, at frame: CGRect, seen: CGRect, _ quality: CGInterpolationQuality, in context: CGContext) {
+        context.saveGState()
+        context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
+        context.scaleBy(x: zoom, y: zoom)
+        context.translateBy(x: -shown.minX, y: -shown.minY)
+        context.interpolationQuality = quality
+        Render.put(picture, in: full, context)
+        context.restoreGState()
+    }
+
     /// The picture with its marks, and over them what belongs to the editing alone: the chosen mark's handles
     /// and the crop frame.
     func redraw() {
@@ -393,20 +489,11 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             withoutAnimation { sheet.isHidden = true }
             return
         }
-        // Each pixel of the picture as a square of whole pixels of the screen, where it is shown that large:
-        // looked at closely, a capture shows its pixels and not a blur of them.
         let ratio = zoom * scale
-        let crisp = ratio >= 3 || (ratio >= 1.99 && abs(ratio - ratio.rounded()) < 0.01)
+        let crisp = Self.isCrisp(ratio)
         let full = editor.shot.full
-        // Lays the untouched picture into a bitmap of the part on show.
         func lay(_ picture: CGImage, _ quality: CGInterpolationQuality, in context: CGContext) {
-            context.saveGState()
-            context.translateBy(x: frame.minX - seen.minX, y: frame.minY - seen.minY)
-            context.scaleBy(x: zoom, y: zoom)
-            context.translateBy(x: -shown.minX, y: -shown.minY)
-            context.interpolationQuality = quality
-            Render.put(picture, in: full, context)
-            context.restoreGState()
+            Self.lay(picture, full, shown: shown, zoom: zoom, at: frame, seen: seen, quality, in: context)
         }
         // While the size is changing the picture is drawn in a hurry: from the smaller copy nearest above
         // the size on show, and where the screen has pixels to spare at half as many each way. Nothing of
@@ -419,7 +506,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if !crisp, scale >= 2 { drawScale = scale / 2 }
         } else {
             // At rest: the picture at its best, made once for this size and place.
-            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
+            let key = sizeKey
             if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
                 let old = ground?.key == key ? ground : nil
                 let made = Dots.bitmap(size: seen.size, scale: scale) { context in
