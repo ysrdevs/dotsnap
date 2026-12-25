@@ -31,8 +31,8 @@ final class Library {
     private var unwritten: [String: Unwritten] = [:]
     /// How many captures have no file yet. For checks.
     var waiting: Int { unwritten.count }
-    /// The new capture that is not yet everywhere it goes: the clipboard, its file here, the folder. There is
-    /// never more than one, and it is not marked or cropped before it is.
+    /// The new capture that is not yet everywhere it goes: the clipboard, its file here, and packed for the folder.
+    /// There is never more than one, and it is not marked or cropped before it is.
     var underway: String?
     /// Writes a capture's picture. Checks put a slow or a full disk in its place.
     var writeFile: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
@@ -76,14 +76,20 @@ final class Library {
         writer.sync {}
     }
 
-    /// Waits for that too, and does what it left for the main thread.
+    /// Waits for that, then for the user's folder, and does what they left for the main thread. The library's queue
+    /// hands files to the folder's and never the other way round, so it is the one to be waited for first.
     func settle() {
-        repeat { flush() } while Handback.take()
+        repeat {
+            flush()
+            Exporter.flush()
+        } while Handback.take()
     }
 
-    /// Waits for the new capture that is still on its way, if there is one.
+    /// Waits for the new capture that is still on its way, if there is one. Its file for the user's folder is packed
+    /// by then, and nothing done to the capture can change it any more: writing it is not waited for.
     func settleNew() {
-        if underway != nil { settle() }
+        guard underway != nil else { return }
+        repeat { flush() } while Handback.take()
     }
 
     /// Takes in a new capture, puts it first and chooses it.

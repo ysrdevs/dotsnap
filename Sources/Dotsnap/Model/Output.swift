@@ -73,10 +73,21 @@ enum Exporter {
     /// Writes the bytes of a saved file. Checks put a slow or a full disk in its place.
     nonisolated(unsafe) static var writeFile: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 
+    /// Files go into the user's folder here, one after another in the order they were asked for. The folder may be on
+    /// a slow disk or across a network, and nothing but the next file for it waits for that.
+    nonisolated private static let folderLine = DispatchQueue(label: "com.ysr.dotsnap.folder", qos: .userInitiated)
+    /// How many packed files may wait for the folder. When it is that far behind the library's queue waits for it,
+    /// and with that the next capture, so that they do not fill the memory.
+    nonisolated static let mostWaiting = 8
+    nonisolated private static let room = DispatchSemaphore(value: mostWaiting)
+
+    /// Waits until every file handed over so far is in the folder.
+    static func flush() { folderLine.sync {} }
+
     /// Writes a capture as it is now into the chosen folder, in the chosen kind of file, and says where it went
-    /// once the file is there. It is drawn, packed and written on the library's queue, after everything asked for
-    /// before: one that is still to be saved by itself was first, and gets the first name. Whatever happens to the
-    /// capture from here on, being marked or deleted, changes nothing about the file.
+    /// once the file is there. It is drawn and packed on the library's queue, after everything asked for before:
+    /// one that is still to be saved by itself was first, and gets the first name. Whatever happens to the capture
+    /// from here on, being marked or deleted, changes nothing about the file.
     static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil, then done: @escaping @MainActor (Result<URL, Failure>) -> Void = { _ in }) {
         let library = Library.shared
         guard let shot = library.shot(id), let picture = library.picture(id) else { return done(.failure(.nothing)) }
@@ -104,26 +115,33 @@ enum Exporter {
         }
     }
 
-    /// Saves a capture away from the main thread, as it is handed over. Says on the main thread how it went.
+    /// Saves a capture as it is handed over, and says on the main thread how it went. Called on the library's queue,
+    /// which draws and packs it in its turn: the history's own file may be gone a moment later. Only the bytes go on
+    /// to the folder's queue.
     nonisolated static func save(_ shot: Shot, _ picture: CGImage, as format: FileFormat, to folder: URL, then done: @escaping @MainActor (Result<URL, Failure>) -> Void) {
-        let (result, tried) = write(shot, format, to: folder) {
-            Render.image(shot, picture: picture).flatMap { PictureFile.data($0, format: format, scale: shot.scale) }
-        }
-        Handback.leave {
-            if tried { FolderAccess.noteAsked(folder) }
-            done(result)
+        let data = Render.image(shot, picture: picture).flatMap { PictureFile.data($0, format: format, scale: shot.scale) }
+        room.wait()
+        folderLine.async {
+            autoreleasepool {
+                let (result, tried) = write(data, of: shot, format, to: folder)
+                Handback.leave {
+                    if tried { FolderAccess.noteAsked(folder) }
+                    done(result)
+                }
+            }
+            room.signal()
         }
     }
 
     /// Writes the file, and says too whether it got as far as trying: writing into the Desktop, Documents or
     /// Downloads is what brings up macOS's question about that folder.
-    nonisolated static func write(_ shot: Shot, _ format: FileFormat, to folder: URL, _ pack: () -> Data?) -> (result: Result<URL, Failure>, tried: Bool) {
+    nonisolated private static func write(_ data: Data?, of shot: Shot, _ format: FileFormat, to folder: URL) -> (result: Result<URL, Failure>, tried: Bool) {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
             return (.failure(.folder(folder.path)), false)
         }
-        guard let data = pack() else { return (.failure(.nothing), false) }
+        guard let data else { return (.failure(.nothing), false) }
         let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
         do {
             try writeFile(data, file)

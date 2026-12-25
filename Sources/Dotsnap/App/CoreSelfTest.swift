@@ -108,6 +108,7 @@ enum CoreSelfTest {
         welcome()
         await about()
         savingByHand()
+        await FolderSelfTest.run()
         await permission()
         timing()
         nothingAsked()
@@ -683,11 +684,20 @@ enum CoreSelfTest {
             case words(String), picture(Data, of: String?)
         }
         let library = Library.shared, preferences = Preferences.shared, board = Clipboard.board
-        let normally = library.writeFile
+        let normally = library.writeFile, plainly = Exporter.writeFile
         let (limit, copies) = (preferences.historyLimit, preferences.copiesAfterCapture)
+        /// How long the folder takes for a file, for the queue that writes there to read.
+        let lag = DispatchQueue(label: "lag")
+        nonisolated(unsafe) var folderLag: UInt32 = 0
+        Exporter.writeFile = { data, file in
+            usleep(lag.sync { folderLag })
+            try plainly(data, file)
+        }
         preferences.historyLimit = 6
         defer {
             library.writeFile = normally
+            library.settle()
+            Exporter.writeFile = plainly
             preferences.historyLimit = limit
             preferences.copiesAfterCapture = copies
         }
@@ -782,7 +792,7 @@ enum CoreSelfTest {
                     }
                 case 16:
                     let slow = UInt32.random(in: 0..<8000, using: &chance)
-                    library.inBackground { usleep(slow) }
+                    if Bool.random(using: &chance) { library.inBackground { usleep(slow) } } else { lag.sync { folderLag = slow } }
                 case 17, 18: try? await Task.sleep(for: .milliseconds(Int.random(in: 0..<8, using: &chance)))
                 default:
                     guard Int.random(in: 0..<3, using: &chance) == 0 else { continue }
