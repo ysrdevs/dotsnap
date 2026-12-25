@@ -327,6 +327,13 @@ enum PictureFile {
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
+    /// The bytes of a picture as TIFF, for the clipboard.
+    static func tiff(_ image: CGImage, scale: Double) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
+        return rep.tiffRepresentation
+    }
+
     static func flattened(_ image: CGImage, on colour: RGB = .white) -> CGImage? {
         let size = CGSize(width: image.width, height: image.height)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -339,6 +346,11 @@ enum PictureFile {
 
     static func read(_ url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    static func read(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
