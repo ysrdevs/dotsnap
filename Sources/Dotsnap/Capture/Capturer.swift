@@ -48,8 +48,9 @@ enum Capturer {
             case .area, .window:
                 // The screens are taken first and shown still, so what is chosen is what was there when the
                 // shortcut was pressed: an open menu stays open in the picture.
+                let list = ScreenList()
                 var frozen: [(ScreenInfo, CGImage)] = []
-                for screen in screens { frozen.append((screen, try await source.grab(screen))) }
+                for screen in screens { frozen.append((screen, try await source.grab(screen, from: list))) }
                 let windows = source.windows()
                 guard let pick = await OverlayController.shared.pick(mode: mode, screens: frozen, windows: windows) else { return nil }
                 switch pick {
@@ -58,7 +59,7 @@ enum Capturer {
                     return finish(part, mode: .area, source: screen.name, scale: screen.scale, on: screen)
                 case .window(let window):
                     let screen = Screens.screen(at: CGPoint(x: window.frame.midX, y: window.frame.midY), among: screens) ?? screens[0]
-                    var picture = try await source.grab(window)
+                    var picture = try await source.grab(window, from: list)
                     // What macOS hands over decides the scale: a window is as many pixels as it is.
                     let scale = window.frame.width > 0 ? max((CGFloat(picture.width) / window.frame.width).rounded(), 1) : screen.scale
                     if Preferences.shared.windowShadow, let shadowed = Trim.shadowed(picture, scale: scale) { picture = shadowed }
