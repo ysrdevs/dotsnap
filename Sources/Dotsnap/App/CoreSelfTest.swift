@@ -88,6 +88,7 @@ enum CoreSelfTest {
         madeUpScreen()
         await captures()
         history()
+        await oneList()
         marks()
         files()
         editorModel()
@@ -410,6 +411,67 @@ enum CoreSelfTest {
         check(library.shots.isEmpty && library.selected == nil && left.isEmpty, "clearing the history leaves nothing behind")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
         check(files.count == 1, "but a file that was saved stays where it is")
+    }
+
+    /// The pictures of several screens share the list of what is on them, for as long as it is right.
+    private static func oneList() async {
+        guard let source else { return }
+        let one = MadeUpScreen.screen
+        let two = ScreenInfo(id: 2, name: "Second", frame: one.frame.offsetBy(dx: 1440, dy: 0), scale: 2)
+        let three = ScreenInfo(id: 3, name: "Third", frame: one.frame.offsetBy(dx: 2880, dy: 0), scale: 2)
+
+        // When a kept list still serves.
+        let listed = ScreenList.Listed(screens: [one, two], hidden: [5, 6], displays: [1, 2])
+        check(listed.serves(two, screens: [one, two], hidden: [5, 6]) && listed.serves(two, screens: [one, two], hidden: [6]), "a kept list serves another screen, also when a window of the app's own has closed")
+        check(!listed.serves(two, screens: [one, two], hidden: [5, 6, 7]), "not when one has opened since: it could not be left out")
+        var turned = two
+        turned.scale = 1
+        check(!listed.serves(two, screens: [one], hidden: []) && !listed.serves(two, screens: [one, turned], hidden: []) && !listed.serves(three, screens: [one, two], hidden: []), "nor when a screen has gone or changed, or was never in it")
+
+        // Whole captures, on three screens.
+        let history = Set(Library.shared.shots.map(\.id))
+        source.displays = [one, two, three]
+        func capture(_ mode: CaptureMode) async -> (shot: Shot?, lists: Int, grabs: Int) {
+            let lists = source.lists, grabs = source.grabs
+            let shot = await choose(mode) { view in
+                if mode == .window {
+                    view.pointerMoved(to: CGPoint(x: 1200, y: 300))
+                } else {
+                    view.begin(at: CGPoint(x: 100, y: 100))
+                    view.drag(to: CGPoint(x: 200, y: 200))
+                }
+                view.release()
+            }
+            return (shot, source.lists - lists, source.grabs - grabs)
+        }
+        let area = await capture(.area)
+        check(area.shot != nil && area.lists == 1 && area.grabs == 3, "an area on three screens takes three pictures and one list")
+        let window = await capture(.window)
+        check(window.shot?.source == "Notes" && window.lists == 2 && window.grabs == 4, "a window that is clicked is asked for by itself, with a list of its own")
+
+        // When something happens between the pictures of two screens.
+        var pictures = 0
+        source.fails = { pictures += 1; return pictures == 2 }
+        let again = await capture(.area)
+        check(again.shot != nil && again.lists == 2 && again.grabs == 3, "a picture that cannot be taken from the kept list is taken from a new one")
+        pictures = 0
+        source.fails = { pictures += 1; return pictures >= 2 }
+        let never = await Capturer.run(.area)
+        check(never == nil && pictures == 3 && Capturer.lastError == CaptureError.failed("made up").errorDescription, "and one that cannot be taken from that either has failed")
+        source.fails = { source.hidden = [9]; return false }
+        let opened = await capture(.area)
+        check(opened.shot != nil && opened.lists == 2 && opened.grabs == 3, "a window of the app's own that opens between two screens is in the list of the next")
+        source.hidden = []
+        source.fails = { source.displays = [one, two]; return false }
+        let lists = source.lists
+        let unplugged = await Capturer.run(.area)
+        check(unplugged == nil && source.lists == lists + 3 && Capturer.lastError == CaptureError.noScreen.errorDescription, "a screen unplugged between two pictures is said to be gone")
+
+        source.fails = { false }
+        source.displays = [one]
+        for shot in Library.shared.shots where !history.contains(shot.id) { Library.shared.remove(shot.id) }
+        check(Set(Library.shared.shots.map(\.id)) == history, "the history is as it was for the rest of the checks")
+        CardController.shared.dismiss()
     }
 
     // MARK: Drawing

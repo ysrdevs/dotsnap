@@ -20,23 +20,42 @@ final class MadeUpScreen: ScreenSource {
     var stack = [browser, notes, charts]
     /// How many pictures were asked for, so a check can tell when nothing was taken.
     private(set) var grabs = 0
+    /// And how many times the list of what is on the screen was.
+    private(set) var lists = 0
+    /// The screens. Checks may add some, which all show the same.
+    var displays = [screen]
+    /// The app's own windows that must not be in a picture. Checks open some.
+    var hidden: Set<UInt32> = []
+    /// Says before a picture is taken whether it fails, for checks.
+    var fails: () -> Bool = { false }
 
     private var desktop: CGImage?
     private var drawn: [UInt32: CGImage] = [:]
 
-    func screens() -> [ScreenInfo] { [Self.screen] }
+    func screens() -> [ScreenInfo] { displays }
     func windows() -> [WindowInfo] { stack }
     func pointer() -> CGPoint { pointerPlace }
 
-    func grab(_ screen: ScreenInfo) async throws -> CGImage {
+    func grab(_ screen: ScreenInfo) async throws -> CGImage { try await grab(screen, from: ScreenList()) }
+
+    func grab(_ screen: ScreenInfo, from list: ScreenList) async throws -> CGImage {
+        try await list.picture(ifServes: { $0.serves(screen, screens: displays, hidden: hidden) }, ask: listed) { listed in
+            guard listed.displays.contains(screen.id) else { throw CaptureError.noScreen }
+            if fails() { throw CaptureError.failed("made up") }
+            grabs += 1
+            return whole()
+        }
+    }
+
+    private func listed() async throws -> ScreenList.Listed {
         guard Permission.state == .granted else { throw CaptureError.notAllowed }
-        guard screen.id == Self.screen.id else { throw CaptureError.noScreen }
-        grabs += 1
-        return whole()
+        lists += 1
+        return ScreenList.Listed(screens: displays, hidden: hidden, displays: Set(displays.map(\.id)))
     }
 
     func grab(_ window: WindowInfo) async throws -> CGImage {
         guard Permission.state == .granted else { throw CaptureError.notAllowed }
+        lists += 1
         guard stack.contains(where: { $0.id == window.id }) else { throw CaptureError.windowGone }
         grabs += 1
         return picture(of: window)

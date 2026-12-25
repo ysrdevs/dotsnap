@@ -38,6 +38,12 @@ at every capture on a Mac where it did. A
 window is `SCContentFilter(desktopIndependentWindow:)`: the window by itself,
 whole even where something covers it, with see-through corners. The pointer is never in a picture.
 
+ScreenCaptureKit wants its list of what is on the screen for every picture, and takes a moment to make it. With
+several screens their pictures share it (`ScreenList`): it is asked for with the first screen and serves the
+others. A kept list is used only while the screens are the same and no window of the app's own has opened that
+would have to be left out. Otherwise, or when the picture cannot be taken from it, the list is asked for again.
+The screens are still taken one after the other, and a clicked window is asked for with a list of its own.
+
 `Capturer.capture` is one capture from start to finish:
 
 - **Whole screen**: the screen the pointer is on, at once.
