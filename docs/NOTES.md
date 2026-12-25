@@ -10,7 +10,7 @@ Sources/Dotsnap/
   App/      start-up, the made-up screen for pictures and checks, the checks themselves
   Capture/  everything that talks to the screen: ScreenCaptureKit, the permission, the shortcuts, the
             overlay an area or a window is chosen on, and the capture from start to finish
-  Editor/   the one renderer, the editor's model, and the canvas marks are drawn on
+  Editor/   the one renderer, the packer of PNG files, the editor's model, and the canvas marks are drawn on
   Kit/      the dot look: colours, dot text, small controls
   Menu/     the menu bar item, its menu, open at login
   Model/    captures and marks, the history, settings, shortcuts, the clipboard and files
@@ -136,6 +136,13 @@ as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has
 was clear becomes white. A drag out of the app is a PNG written into a `Dragged` folder of the app's own,
 which is emptied when the app opens.
 
+Every PNG of a megabyte of pixels or more is packed by `Packer`, on up to eight cores where ImageIO uses one.
+The picture is cut into strips of rows; each is packed by itself with the system's zlib and is an `IDAT` part of
+its own, and together they are one ordinary stream. What stands before the pixels (size, colours, dots per inch)
+is what ImageIO writes for one pixel of the same picture, with the real size put in, so a file says no more
+and no less than before, and reads back as the same picture. `Packer` takes the layouts the screen and `Render` hand over
+(eight bits, `RGBA` or `BGRA`, with or without alpha); anything else, or anything that fails, is packed by ImageIO.
+
 ## Permissions
 
 macOS asks the user about two things, and the app never brings either question up by itself: each comes
@@ -196,7 +203,7 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
-back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
+back pixel by pixel, PNG and JPEG written and read, `Packer` beside ImageIO, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
 what happens without permission, how long
 drawing takes, and at the end that nothing was asked of macOS.
