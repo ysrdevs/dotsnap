@@ -179,10 +179,15 @@ final class Library {
         writer.async { files.forEach { try? FileManager.default.removeItem(at: $0) } }
     }
 
-    /// How much room the kept captures take on disk.
-    var bytes: Int64 {
-        flush()
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        return files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    /// Works out how much room the kept captures take on disk, and says it when it is known. It is counted
+    /// after everything asked for so far is written, and nothing waits for that: a large screen takes a
+    /// moment to pack.
+    func measure(_ answer: @escaping @MainActor (Int64) -> Void) {
+        let folder = folder
+        writer.async {
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            let bytes = files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+            DispatchQueue.main.async { answer(bytes) }
+        }
     }
 }

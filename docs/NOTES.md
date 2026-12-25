@@ -82,6 +82,11 @@ capture can be opened later and its marks moved or taken off: nothing is ever dr
 The crop is kept the same way, as a rectangle. The history holds the last 20, 50 or 100; older ones are
 deleted with their files. Files the user saved elsewhere are theirs and are never touched.
 
+Files are written one after another off the main thread, and nothing waits for them but quitting. The room
+they take, shown in Settings, is counted in the same line after the writes ahead of it (`Library.measure`), and
+the row says it when it is known. While the window is closed it does not follow the history either: it is
+brought up to date when it is shown (`MainWindow.show`), so a capture taken meanwhile does not wait for it.
+
 ## Drawing
 
 `Render` is the one place marks are drawn. The canvas, the clipboard, a saved file, a pinned picture and the
