@@ -29,7 +29,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// Called when the picture is shown larger or smaller.
     var onZoom: () -> Void = {}
 
-    private let field = CALayer.plain()
+    private let field = DotFieldLayer()
     private let sheet = CALayer.plain()
     private var fieldKey = ""
     /// The untouched picture as it lies in the part of the view it is shown in, at the size on show. Made
@@ -76,7 +76,6 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         layer?.backgroundColor = Look.well.cg()
         layer?.cornerRadius = Look.cardRadius
         layer?.masksToBounds = true
-        field.contentsGravity = .topLeft
         layer?.addSublayer(field)
         sheet.borderWidth = 1
         sheet.borderColor = RGB.white.cg(0.1)
@@ -367,11 +366,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
         let key = "\(bounds.size)|\(scale)"
         if key != fieldKey {
             fieldKey = key
-            withoutAnimation {
-                field.frame = bounds
-                field.contentsScale = scale
-                field.contents = Dots.field(size: bounds.size, pitch: 10, scale: scale, color: RGB.white.cg(0.04))
-            }
+            withoutAnimation { field.fill(bounds, scale: scale) }
         }
         placeField()
         // A window being dragged larger or smaller is a size changing too.
