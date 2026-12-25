@@ -328,20 +328,24 @@ enum PictureFile {
     /// The bytes of a picture as PNG or JPEG. `scale` is written into the file, so a capture from a Retina
     /// screen opens at the size it had on screen.
     static func data(_ image: CGImage, format: FileFormat, scale: Double, quality: Double = 0.9) -> Data? {
-        let data = NSMutableData()
-        let type = format == .png ? "public.png" : "public.jpeg"
-        guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else { return nil }
         var properties: [CFString: Any] = [
             kCGImagePropertyDPIWidth: 72 * scale,
             kCGImagePropertyDPIHeight: 72 * scale,
         ]
-        var picture = image
-        if format == .jpeg {
-            properties[kCGImageDestinationLossyCompressionQuality] = quality
-            // JPEG has no see-through parts: what was clear becomes white.
-            picture = flattened(image) ?? image
+        if format == .png {
+            // On several cores where that is possible, and otherwise by ImageIO: the picture read back is the same.
+            return Packer.png(image) { written($0, "public.png", properties) } ?? written(image, "public.png", properties)
         }
-        CGImageDestinationAddImage(destination, picture, properties as CFDictionary)
+        properties[kCGImageDestinationLossyCompressionQuality] = quality
+        // JPEG has no see-through parts: what was clear becomes white.
+        return written(flattened(image) ?? image, "public.jpeg", properties)
+    }
+
+    /// A picture packed by ImageIO.
+    static func written(_ image: CGImage, _ type: String, _ properties: [CFString: Any]) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 

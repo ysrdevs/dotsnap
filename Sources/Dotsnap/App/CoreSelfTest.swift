@@ -1,5 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
+import os
+import zlib
 
 /// The checks of everything but updates, on a made-up Mac: `Dotsnap --self-test core`, with DOTSNAP_HOME set.
 ///
@@ -115,6 +117,7 @@ enum CoreSelfTest {
         marks()
         arrows()
         files()
+        packer()
         editorModel()
         canvas()
         await closer()
@@ -885,6 +888,154 @@ enum CoreSelfTest {
         check(Exporter.folderWords(URL(fileURLWithPath: "/tmp/Screenshots")) == "Screenshots", "a folder is named by its last part")
         check(Clipboard.copy(shot.id) && clipboardSize() == CGSize(width: clear.width, height: clear.height), "a capture is copied with what is drawn on it")
         library.remove(shot.id)
+    }
+
+    /// PNG packed on several cores has to be, read back, what ImageIO's own file is.
+    private static func packer() {
+        func theirs(_ image: CGImage, _ scale: Double = 2) -> Data? {
+            PictureFile.written(image, "public.png", [kCGImagePropertyDPIWidth: 72 * scale, kCGImagePropertyDPIHeight: 72 * scale])
+        }
+        func ours(_ image: CGImage, _ scale: Double = 2, threads: Int = Packer.most) -> Data? {
+            Packer.png(image, threads: threads, least: 0) { theirs($0, scale) }
+        }
+        /// Everything ImageIO reads out of a file: the pixels as they lie in memory, how they lie, and what is said about them.
+        func same(_ a: Data?, _ b: Data?) -> Bool {
+            guard let a, let b, let one = CGImageSourceCreateWithData(a as CFData, nil), let two = CGImageSourceCreateWithData(b as CFData, nil),
+                  let first = CGImageSourceCreateImageAtIndex(one, 0, nil), let second = CGImageSourceCreateImageAtIndex(two, 0, nil),
+                  let said = CGImageSourceCopyPropertiesAtIndex(one, 0, nil) as NSDictionary?, let meant = CGImageSourceCopyPropertiesAtIndex(two, 0, nil) as NSDictionary? else { return false }
+            return first.width == second.width && first.height == second.height && first.bitmapInfo == second.bitmapInfo
+                && first.bitsPerComponent == second.bitsPerComponent && first.bitsPerPixel == second.bitsPerPixel && first.bytesPerRow == second.bytesPerRow
+                && first.colorSpace?.copyICCData() == second.colorSpace?.copyICCData() && said == meant
+                && first.dataProvider?.data as Data? == second.dataProvider?.data as Data?
+        }
+        /// A strict look at the parts of a file: each check sum, their order, and one whole stream of pixels.
+        func parts(_ data: Data?) -> (names: [String], notes: [Data], pixels: [UInt8])? {
+            guard let data else { return nil }
+            let bytes = [UInt8](data)
+            var at = 8, names: [String] = [], notes: [Data] = [], stream: [UInt8] = []
+            func number(_ at: Int) -> Int { bytes[at..<(at + 4)].reduce(0) { $0 << 8 | Int($1) } }
+            while at + 12 <= bytes.count, at + 12 + number(at) <= bytes.count {
+                let length = number(at), named = Array(bytes[(at + 4)..<(at + 8 + length)])
+                guard Int(crc32_z(0, named, named.count)) == number(at + 8 + length) else { return nil }
+                let name = String(decoding: named[..<4], as: UTF8.self)
+                if name == "IDAT" { stream += named[4...] } else { notes.append(Data(named)) }
+                if name != "IDAT" || names.last != "IDAT" { names.append(name) }
+                at += 12 + length
+            }
+            guard at == bytes.count, notes.count > 1, notes[0].count == 17 else { return nil }
+            let size = notes[0].dropFirst(4).prefix(8).map { Int($0) }
+            let width = size[..<4].reduce(0) { $0 << 8 | $1 }, height = size[4...].reduce(0) { $0 << 8 | $1 }
+            let room = (width * (notes[0][13] == 2 ? 3 : 4) + 1) * height
+            var pixels = [UInt8](repeating: 0, count: room + 1), made = uLong(room + 1), read = uLong(stream.count)
+            // This also holds the stream to its own check sum.
+            guard uncompress2(&pixels, &made, stream, &read) == Z_OK, Int(made) == room, Int(read) == stream.count else { return nil }
+            return (names, notes, pixels)
+        }
+
+        let little = CGBitmapInfo.byteOrder32Little.rawValue
+        let layouts: [(String, UInt32)] = [
+            ("RGBA", CGImageAlphaInfo.premultipliedLast.rawValue), ("BGRA", CGImageAlphaInfo.premultipliedFirst.rawValue | little),
+            ("RGBX", CGImageAlphaInfo.noneSkipLast.rawValue), ("BGRX", CGImageAlphaInfo.noneSkipFirst.rawValue | little),
+        ]
+        let screen = CGColorSpace(name: CGColorSpace.sRGB)!, wide = CGColorSpace(name: CGColorSpace.displayP3)!
+        /// A picture of made-up bytes, each asked for by row and place in it, with `spare` bytes after every row.
+        func made(_ width: Int, _ height: Int, _ info: UInt32, spare: Int = 0, space: CGColorSpace = screen, bits: Int = 8, _ byte: (Int, Int) -> UInt8) -> CGImage? {
+            let row = width * bits / 2 + spare
+            var bytes = [UInt8](repeating: 0, count: row * height)
+            for y in 0..<height { for x in 0..<row { bytes[y * row + x] = byte(y, x) } }
+            guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+            return CGImage(width: width, height: height, bitsPerComponent: bits, bitsPerPixel: bits * 4, bytesPerRow: row, space: space, bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        }
+
+        // Every colour under every alpha: a row for each alpha, the colours along it, also the ones too strong for it.
+        for (name, info) in layouts {
+            let pairs = made(256, 256, info) { y, x in x % 4 == 3 ? UInt8(y) : UInt8(x / 4) }
+            check(pairs.map { same(ours($0), theirs($0)) } == true, "\(name): every colour under every alpha is packed as ImageIO packs it")
+        }
+        // Sizes that are odd, thin, tall or one pixel, whole and cut from a larger picture, on a few threads and on several.
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        func chance() -> UInt64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed >> 8 }
+        var differ: [String] = [], tried = 0
+        for (width, height) in [(1, 1), (1, 900), (2300, 1), (3, 5000), (331, 257), (640, 401)] {
+            for (name, info) in layouts {
+                for space in [screen, wide] {
+                    let kind = tried % 3, soft = tried % 2 == 0
+                    let whole = made(width, height, info, spare: tried % 5 * 4, space: space) { y, x in
+                        if x % 4 == 3, !soft || y % 7 < 4 { return 255 }
+                        return kind == 0 ? UInt8(truncatingIfNeeded: chance()) : kind == 1 ? UInt8(truncatingIfNeeded: x / 9 + y) : (x / 40 + y / 11) % 2 == 0 ? 240 : 30
+                    }
+                    let cut = whole?.cropping(to: CGRect(x: width / 3, y: height / 4, width: max(width / 2, 1), height: max(height / 2, 1)))
+                    for picture in [whole, cut] {
+                        tried += 1
+                        guard let picture, let mine = ours(picture, 2), let other = theirs(picture, 2), same(mine, other), let a = parts(mine), let b = parts(other),
+                              a.names == b.names, a.notes == b.notes, ours(picture, 2, threads: 2) == mine, ours(picture, 2, threads: 3) == mine else {
+                            differ.append("\(name) \(width)x\(height)")
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        check(differ.isEmpty, "\(tried) made-up pictures are valid files that read back as ImageIO's do and say what they say, the same on any number of threads \(differ.joined(separator: ", "))")
+        // What lies between two rows, and colours where nothing shows, are never in the file.
+        func hiding(_ secret: UInt8) -> CGImage? {
+            made(301, 200, layouts[0].1, spare: 60) { y, x in x >= 301 * 4 ? secret : y < 50 ? (x % 4 == 3 ? 0 : secret) : 255 }
+        }
+        check(hiding(0).flatMap { ours($0) } != nil && hiding(0).flatMap { ours($0) } == hiding(173).flatMap { ours($0) }, "what lies beside the rows or under clear pixels leaves no trace in a file")
+        let secret = plain(700, 500, stripes: true)
+        var shot = Shot(mode: .area, width: 700, height: 500, scale: 2)
+        shot.marks = [Mark(kind: .hide, a: CGPoint(x: 100, y: 100), b: CGPoint(x: 500, y: 400), ink: .red, weight: 2)]
+        let hidden = Render.image(shot, picture: secret)
+        let seen = hidden?.bytes().flatMap { bytes in made(700, 500, layouts[0].1) { y, x in bytes[y * 2800 + x] } }
+        check(hidden.flatMap { ours($0) } != nil && hidden.flatMap { ours($0) } == seen.flatMap { ours($0) }, "with a part hidden the file is made of what is seen and nothing else")
+        // A finished file is looked over before it is used: no change to it may go unseen, not even one with the part's check sum made right again.
+        let small = made(24, 20, layouts[0].1, space: wide) { y, x in x % 4 == 3 ? UInt8(255 - y * 9) : UInt8((x * 5 + y * 7) % 60) }
+        let sample = small?.cropping(to: CGRect(x: 0, y: 0, width: 1, height: 1)).flatMap { theirs($0) }
+        if let small, let sample, let good = ours(small) {
+            let bytes = [UInt8](good)
+            var unseen = 0, at = 8
+            while at + 12 <= bytes.count {
+                let length = bytes[at..<(at + 4)].reduce(0) { $0 << 8 | Int($1) }, sum = at + 8 + length
+                for place in at..<(sum + 4) {
+                    var changed = bytes
+                    changed[place] ^= 1 << (place % 8)
+                    if Packer.holds(Data(changed), small, like: sample) { unseen += 1 }
+                    guard place >= at + 4, place < sum else { continue }
+                    let fresh = crc32_z(0, Array(changed[(at + 4)..<sum]), length + 4)
+                    for byte in 0..<4 { changed[sum + byte] = UInt8(truncatingIfNeeded: fresh >> (24 - byte * 8)) }
+                    // A few bits of a stream mean nothing. With those changed it is still the same picture.
+                    if Packer.holds(Data(changed), small, like: sample), !same(Data(changed), good) { unseen += 1 }
+                }
+                at = sum + 4
+            }
+            let short = (0..<bytes.count).allSatisfy { !Packer.holds(good.prefix($0), small, like: sample) }
+            check(Packer.holds(good, small, like: sample) && at == bytes.count && unseen == 0 && short, "a file with any byte changed or missing is not handed out")
+            let other = made(24, 20, layouts[0].1, space: wide) { y, x in (x % 4 == 3 ? UInt8(255 - y * 9) : UInt8((x * 5 + y * 7) % 60)) + (y == 13 && x == 41 ? 1 : 0) }
+            check(other.map { Packer.holds(good, $0, like: sample) } == false, "nor is a file that is one step of one colour off")
+        } else { check(false, "a small picture is packed") }
+        // What is not known here is left to ImageIO, and so is everything when ImageIO's own words are missing or strange.
+        let deep = made(40, 30, CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue, bits: 16) { _, x in x % 8 > 5 ? 255 : UInt8(x % 200) }
+        let grey = CGContext(data: nil, width: 40, height: 30, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)?.makeImage()
+        let turned = made(40, 30, CGImageAlphaInfo.premultipliedFirst.rawValue) { _, x in x % 4 == 0 ? 255 : UInt8(x) }
+        check([deep, grey, turned].allSatisfy { picture in picture.map { ours($0) == nil && PictureFile.data($0, format: .png, scale: 2) == theirs($0) } == true }, "sixteen bits, grey and other orders of bytes are left to ImageIO")
+        let half = CGContext(data: nil, width: 700, height: 500, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+        half?.setFillColor(gray: 1, alpha: 1)
+        half?.fill(CGRect(x: 0, y: 0, width: 350, height: 500))
+        let masked = half?.makeImage().flatMap { secret.masking($0) }
+        check(masked.map { ours($0) == nil && PictureFile.data($0, format: .png, scale: 2) == theirs($0) } == true, "a picture with a mask over it is left to ImageIO, which leaves out what the mask hides")
+        let some = plain(700, 600, stripes: true)
+        check(Packer.png(some) { _ in nil } == nil && Packer.png(some) { _ in Data([1, 2, 3]) } == nil && Packer.png(some) { theirs($0).map { $0.dropLast(20) } } == nil && Packer.png(some, least: 0) { _ in theirs(some) } == nil, "without ImageIO's words for the head of the file nothing is packed here")
+        check(PictureFile.data(some, format: .png, scale: 2) == ours(some) && ours(some) != theirs(some), "a large picture does go through the packer")
+        // Several at once, from threads that matter and threads that do not, while the main thread waits for them.
+        let wanted = ours(some), results = OSAllocatedUnfairLock(initialState: 0)
+        let group = DispatchGroup()
+        for index in 0..<12 {
+            DispatchQueue.global(qos: index % 2 == 0 ? .utility : .userInitiated).async(group: group) {
+                if PictureFile.data(some, format: .png, scale: 2) == wanted { results.withLock { $0 += 1 } }
+            }
+        }
+        let alongside = PictureFile.data(some, format: .png, scale: 2) == wanted
+        check(group.wait(timeout: .now() + 20) == .success && results.withLock { $0 } == 12 && alongside, "thirteen pictures packed at the same time all come out right")
     }
 
     // MARK: The editor
