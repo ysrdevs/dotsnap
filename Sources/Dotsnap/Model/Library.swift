@@ -41,6 +41,11 @@ final class Library {
         announce()
     }
 
+    /// Does `work` in line with the files being written. For checks: a slow disk, or a look at what is there.
+    func inLine(_ work: @escaping @Sendable () -> Void) {
+        writer.async(execute: work)
+    }
+
     private func pictureFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).png") }
     private func thumbFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).small.png") }
 

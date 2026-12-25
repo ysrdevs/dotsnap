@@ -1266,15 +1266,23 @@ enum CoreSelfTest {
         func file(_ shot: Shot) -> URL { library.folder.appendingPathComponent("\(shot.id).png") }
         func written(_ shot: Shot) -> Bool { FileManager.default.fileExists(atPath: file(shot).path) }
         func right(_ count: String) -> String { "\(count), \(Words.size(folderBytes()))" }
+        /// Nothing is written until it is signalled, or for five seconds: whoever waits for a file gets it, and is found out.
+        func slowDisk() -> DispatchSemaphore {
+            let go = DispatchSemaphore(value: 0)
+            library.inLine { _ = go.wait(timeout: .now() + 5) }
+            return go
+        }
         library.clear()
         main.show(.settings)
         check(words() == "Nothing kept yet", "with nothing kept Settings says so")
 
         // Two large captures one after the other, with Settings open: each is counted at once and packs on its own.
+        let disk = slowDisk()
         let first = library.add(noise(3000, 2000, seed: 7), mode: .area, source: "Test", scale: 2)
         check(!written(first) && words() == "1 capture", "a capture is counted in Settings before it is packed, and no room is claimed for it yet")
         let second = library.add(noise(3000, 2000, seed: 8), mode: .area, source: "Test", scale: 2)
         check(!written(second) && words() == "2 captures", "and the next one too")
+        disk.signal()
         var least = Int64.max
         let told = await until {
             if words().contains(",") { least = min(least, settings.room?.bytes ?? 0) }
@@ -1311,8 +1319,10 @@ enum CoreSelfTest {
 
         // Closed on Settings, a capture is not waited for either, and the app quits the moment it is taken.
         main.close()
+        let busy = slowDisk()
         let last = library.add(noise(3000, 2000, seed: 9), mode: .area, source: "Test", scale: 2)
         check(!written(last), "with the window closed on Settings nobody waits for a capture either")
+        busy.signal()
         NSApp.delegate?.applicationWillTerminate?(Notification(name: NSApplication.willTerminateNotification))
         let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))) ?? Data()
         check(PictureFile.read(file(last))?.width == 3000 && (try? JSONDecoder().decode([Shot].self, from: index))?.first?.id == last.id, "quitting right after a capture still leaves all of it on disk")
