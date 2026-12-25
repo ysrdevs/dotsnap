@@ -98,13 +98,6 @@ enum Render {
         }
     }
 
-    /// Whether a picture is already the kind `image` makes, so that drawing it with no marks on it would give
-    /// the same pixels again. One from a screen is in that screen's own colours, and is not.
-    static func isDrawn(_ picture: CGImage) -> Bool {
-        picture.colorSpace == CGColorSpace(name: CGColorSpace.sRGB) && picture.bitsPerComponent == 8 && picture.bitsPerPixel == 32
-            && picture.bitmapInfo.rawValue == CGImageAlphaInfo.premultipliedLast.rawValue
-    }
-
     /// A small copy for a list, no wider or taller than `side` pixels.
     static func thumb(_ shot: Shot, picture: CGImage, veil: Veil? = nil, side: CGFloat = 320) -> CGImage? {
         let frame = shot.frame.integral

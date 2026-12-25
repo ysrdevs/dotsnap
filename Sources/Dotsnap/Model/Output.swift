@@ -22,43 +22,15 @@ enum Clipboard {
         return board.writeObjects([item])
     }
 
-    /// A new capture's claim to the clipboard, made when it is taken. Its picture gets there a moment later,
-    /// once it is packed.
-    struct Turn {
-        fileprivate let number: Int
-        /// How often the clipboard had changed by then.
-        fileprivate let changes: Int
-    }
+    /// Empties the clipboard for a capture that has just been taken, and says how often it has changed by then.
+    /// The picture gets there a moment later, once it is packed. Until then there is nothing to paste, and not
+    /// something older that would be taken for the capture.
+    static func claim() -> Int { board.clearContents() }
 
-    private static var turns = 0
-    /// The last capture that was put there, and how often the clipboard had changed after it.
-    private static var last = (number: 0, changes: -1)
-
-    static func turn() -> Turn {
-        turns += 1
-        return Turn(number: turns, changes: board.changeCount)
-    }
-
-    /// Packs a new capture and hands it to the clipboard. Not for the main thread.
-    nonisolated static func copy(_ packing: Packing, _ turn: Turn) {
-        let shot = packing.shot
-        guard let copied = packing.copied(shot) else { return }
-        Handback.leave {
-            // Marked or cropped since: what was hidden in the meantime is not handed out any more.
-            guard packing.shot == shot else {
-                Library.shared.inBackground { copy(packing, turn) }
-                return
-            }
-            put(copied.png, copied.tiff, turn)
-        }
-    }
-
-    /// Whatever was copied after the capture was taken stays, and so does a newer capture.
-    private static func put(_ png: Data, _ tiff: Data?, _ turn: Turn) {
-        let changes = board.changeCount
-        guard turn.number > last.number, changes == turn.changes || changes == last.changes else { return }
-        _ = write(png, tiff)
-        last = (turn.number, board.changeCount)
+    /// Puts a new capture there, if nothing was done to the clipboard since it was claimed: whatever was copied
+    /// meanwhile stays, and a newer capture has a claim of its own.
+    static func fill(_ claim: Int, png: Data, tiff: Data?) {
+        if board.changeCount == claim { _ = write(png, tiff) }
     }
 
     @discardableResult
@@ -88,10 +60,10 @@ enum Exporter {
     }
 
     /// A name in `folder` that is not taken: the plain one, or with 2, 3 and so on after it.
-    nonisolated static func freeName(_ base: String, ext: String, in folder: URL, besides claimed: Set<String> = []) -> URL {
+    nonisolated static func freeName(_ base: String, ext: String, in folder: URL) -> URL {
         var candidate = folder.appendingPathComponent("\(base).\(ext)")
         var number = 2
-        while claimed.contains(candidate.path) || FileManager.default.fileExists(atPath: candidate.path) {
+        while FileManager.default.fileExists(atPath: candidate.path) {
             candidate = folder.appendingPathComponent("\(base) \(number).\(ext)")
             number += 1
         }
@@ -100,6 +72,8 @@ enum Exporter {
 
     /// Writes a capture into the chosen folder, in the chosen kind of file, and says where it went.
     static func save(_ id: String, format: FileFormat? = nil, to folder: URL? = nil) -> Result<URL, Failure> {
+        // A capture that is still to be saved by itself was first, and gets the first name.
+        Library.shared.settleNew()
         guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return .failure(.nothing) }
         let format = format ?? Preferences.shared.format
         let folder = folder ?? Preferences.shared.saveFolder
@@ -108,43 +82,16 @@ enum Exporter {
         return result
     }
 
-    /// Files are saved one after another. macOS's question about a folder, or a slow disk, holds up only this.
-    static let saver = DispatchQueue(label: "com.ysr.dotsnap.saver", qos: .userInitiated)
-
-    nonisolated private static let room = DispatchSemaphore(value: Packing.most)
-
-    /// Saves a new capture without holding up the main thread, and says there how it went.
-    static func save(_ packing: Packing, as format: FileFormat, to folder: URL, then done: @escaping @MainActor (Result<URL, Failure>) -> Void) {
-        room.wait()
-        saver.async {
-            defer { room.signal() }
-            autoreleasepool {
-                let (result, tried) = write(packing.shot, format, to: folder) {
-                    var shot = packing.shot
-                    var data = packing.saved(shot, as: format)
-                    // Marked or cropped since: what was hidden in the meantime is not written any more.
-                    while packing.shot != shot {
-                        shot = packing.shot
-                        data = packing.saved(shot, as: format)
-                    }
-                    return data
-                }
-                Handback.leave {
-                    if tried { FolderAccess.noteAsked(folder) }
-                    done(result)
-                }
-            }
+    /// Saves a new capture away from the main thread, as it was taken. Says on the main thread how it went.
+    nonisolated static func save(_ shot: Shot, _ picture: CGImage, as format: FileFormat, to folder: URL, then done: @escaping @MainActor (Result<URL, Failure>) -> Void) {
+        let (result, tried) = write(shot, format, to: folder) {
+            Render.image(shot, picture: picture).flatMap { PictureFile.data($0, format: format, scale: shot.scale) }
+        }
+        Handback.leave {
+            if tried { FolderAccess.noteAsked(folder) }
+            done(result)
         }
     }
-
-    /// Waits until the new captures that are to be saved have been.
-    static func flush() {
-        saver.sync {}
-    }
-
-    nonisolated private static let naming = NSLock()
-    /// Files that are being written: their names are taken, though nothing is there yet.
-    nonisolated(unsafe) private static var claimed: Set<String> = []
 
     /// Writes the file, and says too whether it got as far as trying: writing into the Desktop, Documents or
     /// Downloads is what brings up macOS's question about that folder.
@@ -155,12 +102,7 @@ enum Exporter {
             return (.failure(.folder(folder.path)), false)
         }
         guard let data = pack() else { return (.failure(.nothing), false) }
-        let file = naming.withLock {
-            let free = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder, besides: claimed)
-            claimed.insert(free.path)
-            return free
-        }
-        defer { naming.withLock { _ = claimed.remove(file.path) } }
+        let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
         do {
             try data.write(to: file, options: .atomic)
             return (.success(file), true)

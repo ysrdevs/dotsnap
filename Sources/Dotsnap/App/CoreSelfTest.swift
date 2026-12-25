@@ -441,8 +441,11 @@ enum CoreSelfTest {
         func hold() -> () -> Void {
             let gate = DispatchSemaphore(value: 0)
             library.inBackground { gate.wait() }
-            Exporter.saver.async { gate.wait() }
-            return { gate.signal(); gate.signal() }
+            return { gate.signal() }
+        }
+        /// Lets go in a moment, while the main thread waits.
+        func releaseSoon(_ release: @escaping () -> Void) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { release() }
         }
         func capture(_ picture: CGImage) async -> Shot? {
             source.picture = picture
@@ -457,9 +460,11 @@ enum CoreSelfTest {
         preferences.savesAfterCapture = true
         let first = HandedScreen.picture(1)
         board.clearContents()
+        board.setString("before", forType: .string)
         var release = hold()
         let shot = await capture(first)
-        check(shot != nil && board.data(forType: .png) == nil && !files.fileExists(atPath: file(shot).path) && saved().isEmpty, "a capture is taken before its picture is packed: nothing waits for that")
+        check(board.string(forType: .string) == nil && board.data(forType: .png) == nil, "from the moment a capture is taken, what was on the clipboard before cannot be pasted in its place")
+        check(shot != nil && !files.fileExists(atPath: file(shot).path) && saved().isEmpty, "a capture is taken before its picture is packed: nothing waits for that")
         check(shot.flatMap { library.picture($0.id) } === first, "and it can be looked at meanwhile")
         release()
         Capturer.settle()
@@ -468,13 +473,13 @@ enum CoreSelfTest {
         check(board.pasteboardItems?.count == 1 && board.pasteboardItems?.first?.types == [.png, .tiff], "then the clipboard has it as PNG and TIFF, in that order")
         check(board.data(forType: .png) == packed(first) && board.data(forType: .tiff) == rep.tiffRepresentation, "each with the bytes copying a picture by hand would give")
         check((try? Data(contentsOf: file(shot))) == packed(first), "the history's file has the same bytes as the clipboard")
-        check(shot.map { Render.image($0, picture: first) }?.flatMap(packed) == (try? Data(contentsOf: saved().first ?? file(nil))) && !Render.isDrawn(first), "and the saved file those of the capture drawn and saved by hand")
+        check(shot.map { Render.image($0, picture: first) }?.flatMap(packed) == (try? Data(contentsOf: saved().first ?? file(nil))), "and the saved file those of the capture drawn and saved by hand")
         emptySaved()
         let shadowed = Trim.shadowed(first, scale: 2) ?? first
         let window = await capture(shadowed)
         Capturer.settle()
         let drawn = window.flatMap { Render.image($0, picture: shadowed) }.flatMap(packed)
-        check(Render.isDrawn(shadowed) && drawn != nil && drawn == packed(shadowed) && drawn == (try? Data(contentsOf: saved().first ?? file(nil))) && drawn == (try? Data(contentsOf: file(window))), "a picture that is already as it would be drawn is saved with the very bytes of the history's file")
+        check(drawn != nil && drawn == (try? Data(contentsOf: saved().first ?? file(nil))) && packed(shadowed) == (try? Data(contentsOf: file(window))), "so it is for a window with its shadow")
         emptySaved()
         preferences.format = .jpeg
         let photo = await capture(first)
@@ -494,21 +499,22 @@ enum CoreSelfTest {
         release = hold()
         let older = HandedScreen.picture(3), newer = HandedScreen.picture(4)
         _ = await capture(older)
+        releaseSoon(release)
         _ = await capture(newer)
-        release()
+        check(library.shots.dropFirst().first.map { files.fileExists(atPath: file($0).path) } == true && board.data(forType: .png) == nil, "a second capture waits until the first is handed out")
         Capturer.settle()
         check(board.data(forType: .png) == packed(newer), "of two captures in quick succession the newer one ends up on the clipboard")
         release = hold()
         _ = await capture(older)
         board.clearContents()
         board.setString("between", forType: .string)
+        releaseSoon(release)
         _ = await capture(newer)
-        release()
         Capturer.settle()
         check(board.data(forType: .png) == packed(newer), "also when something was copied between them")
         emptySaved()
 
-        // Hidden before it was packed: then the picture without the hidden part goes nowhere but the history.
+        // Hidden before it was packed: it is handed out as it was taken first, and the hidden part goes nowhere after.
         for cropped in [false, true] {
             board.clearContents()
             release = hold()
@@ -518,22 +524,34 @@ enum CoreSelfTest {
             } else {
                 marked.marks = [Mark(kind: .hide, a: CGPoint(x: 40, y: 40), b: CGPoint(x: 200, y: 140))]
             }
+            releaseSoon(release)
             library.update(marked)
-            release()
+            let changes = board.changeCount, names = saved()
+            check(library.underway == nil && board.data(forType: .png) == packed(first) && names.count == 1, "a capture is on the clipboard and in the folder as it was taken before it is \(cropped ? "cropped" : "marked")")
             Capturer.settle()
+            check(board.changeCount == changes && saved() == names, "and nothing of it is handed out after that")
+            Clipboard.copy(marked.id)
             let wanted = Render.image(marked, picture: first).flatMap(packed)
-            check(wanted != nil && wanted != packed(first) && board.data(forType: .png) == wanted, "a capture \(cropped ? "cropped" : "with a part hidden") before it was packed is copied the way it is now")
-            let tiff = board.data(forType: .tiff).flatMap(NSBitmapImageRep.init(data:))?.cgImage?.bytes()
-            check(tiff != nil && tiff == Render.image(marked, picture: first)?.bytes(), "in both kinds")
-            check(saved().count == 1 && (try? Data(contentsOf: saved()[0])) == wanted, "and saved the same way")
+            check(wanted != nil && wanted != packed(first) && board.data(forType: .png) == wanted, "but for how it is now, when that is copied")
             check(library.thumb(marked.id)?.bytes() == Render.thumb(marked, picture: first)?.bytes(), "and its small copy shows it so")
             emptySaved()
         }
-        let packing = Packing(Shot(mode: .screen, width: first.width, height: first.height), picture: first, savedAs: .png)
-        _ = packing.untouched()
-        var hidden = packing.shot
-        hidden.marks = [Mark(kind: .hide, a: .zero, b: CGPoint(x: 100, y: 100))]
-        check(packing.copied(hidden).map { $0.png != packed(first) } == true && packing.saved(hidden, as: .png) != packed(first), "bytes that are there already are not handed out for a capture with a part hidden")
+
+        // Marked while the queue is busy: the file of the old small copy is still there, and must not be read back.
+        library.settle()
+        if var marked = await capture(first) {
+            Capturer.settle()
+            library.flush()
+            release = hold()
+            marked.marks = [Mark(kind: .hide, a: CGPoint(x: 40, y: 40), b: CGPoint(x: 200, y: 140))]
+            library.update(marked)
+            let small = library.folder.appendingPathComponent("\(marked.id).small.png")
+            check(files.fileExists(atPath: small.path) && library.thumb(marked.id)?.bytes() == Render.thumb(marked, picture: first)?.bytes(), "a small copy from before a part was hidden is not shown again, though its file is still there")
+            release()
+            library.flush()
+            check(PictureFile.read(small)?.bytes() == Render.thumb(marked, picture: first)?.bytes(), "and the file is the new one a moment later")
+        }
+        emptySaved()
 
         // Deleted before it was packed.
         release = hold()
@@ -543,30 +561,17 @@ enum CoreSelfTest {
         Capturer.settle()
         check(!files.fileExists(atPath: file(brief).path) && library.waiting == 0, "a capture deleted before it was packed leaves no file in the history")
         check(board.data(forType: .png) == packed(older) && saved().count == 1, "but it was taken: it is copied and saved like any other")
-        if let brief {
-            var told = false
-            library.makeThumb(Packing(brief, picture: older)) { told = true }
-            await until { told }
-            library.flush()
-            check(told && library.thumb(brief.id) == nil && !files.fileExists(atPath: library.folder.appendingPathComponent("\(brief.id).small.png").path), "and no small copy of it is kept")
-        }
+        check(brief.map { library.thumb($0.id) == nil && !files.fileExists(atPath: library.folder.appendingPathComponent("\($0.id).small.png").path) } == true, "and no small copy of it is kept")
         emptySaved()
 
-        // Saved by itself and by hand at the same moment: every name is used once.
-        let moment = Date()
-        let twice = library.add(newer, mode: .area, source: "Test", scale: 2, date: moment)
-        var went = 0
-        for _ in 0..<8 {
-            Exporter.save(Packing(twice, picture: newer), as: .png, to: preferences.saveFolder) { if case .success = $0 { went += 1 } }
-            if case .success = Exporter.save(twice.id) { went += 1 }
-        }
-        Capturer.settle()
-        check(went == 16 && saved().count == 16 && saved().allSatisfy { PictureFile.read($0)?.width == newer.width }, "captures saved at the same moment never take each other's name")
-        emptySaved()
-
-        let folder = preferences.saveFolder, data = packed(newer)
-        DispatchQueue.concurrentPerform(iterations: 20) { _ in _ = Exporter.write(twice, .png, to: folder) { data } }
-        check(saved().count == 20, "not even when twenty are written at once")
+        // Saved by itself and by hand at the same moment: the first one asked for has the first name.
+        release = hold()
+        let twice = await capture(newer)
+        releaseSoon(release)
+        let byHand = twice.map { Exporter.save($0.id) }
+        let plainName = twice.map { ShotWords.fileName($0.date) } ?? ""
+        check(Set(saved().map(\.lastPathComponent)) == ["\(plainName).png", "\(plainName) 2.png"], "a capture saved by itself and by hand at once is there twice")
+        if case .success(let file)? = byHand { check(file.lastPathComponent == "\(plainName) 2.png", "and the one saved by hand has the 2") } else { check(false, "and the one saved by hand has the 2") }
         emptySaved()
 
         // A save that goes wrong is said so, later.
@@ -627,6 +632,8 @@ enum CoreSelfTest {
         check(index == library.shots, "and the list of them")
         emptySaved()
 
+        await anyOrder(source, emptySaved: emptySaved, saved: saved)
+
         // Whoever shows the captures is told once of each.
         var told = 0
         let watcher = NotificationCenter.default.addObserver(forName: Library.changed, object: nil, queue: nil) { _ in told += 1 }
@@ -645,6 +652,159 @@ enum CoreSelfTest {
         check(library.waiting == 0 && ((try? files.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") }.isEmpty, "and clearing the history right after leaves nothing in it")
         for one in kept { try? files.moveItem(at: elsewhere.appendingPathComponent(one.lastPathComponent), to: one) }
         CardController.shared.dismiss()
+    }
+
+    /// Everything that can happen around a capture, in an order drawn from fixed seeds, next to a plain account of
+    /// what has to come of it. The clipboard is looked at after every step, the files at the end of every run.
+    private static func anyOrder(_ source: HandedScreen, emptySaved: () -> Void, saved: () -> [URL]) async {
+        struct Seeded: RandomNumberGenerator {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                return z ^ (z >> 31)
+            }
+        }
+        enum Held: Equatable {
+            case words(String), picture(Data, of: String?)
+        }
+        let library = Library.shared, preferences = Preferences.shared, board = Clipboard.board
+        let normally = library.writeFile
+        let (limit, copies) = (preferences.historyLimit, preferences.copiesAfterCapture)
+        preferences.historyLimit = 6
+        defer {
+            library.writeFile = normally
+            preferences.historyLimit = limit
+            preferences.copiesAfterCapture = copies
+        }
+        var wrong: [String] = []
+        var steps = 0, taken = 0, early = 0, marked = 0
+        for seed in 1...60 as ClosedRange<UInt64> {
+            var chance = Seeded(state: seed)
+            Capturer.settle()
+            library.clear()
+            library.flush()
+            emptySaved()
+            var shots: [(shot: Shot, picture: CGImage)] = []
+            var files: [String: Data] = [:]
+            var held = Held.words("start \(seed)")
+            func fail(_ what: String) { wrong.append("seed \(seed), step \(steps): \(what)") }
+            func packed(_ image: CGImage?, _ format: FileFormat = .png) -> Data? { image.flatMap { PictureFile.data($0, format: format, scale: 2) } }
+            /// What the folder has to hold: names go to whoever asks first.
+            func note(_ shot: Shot, _ picture: CGImage) {
+                let base = ShotWords.fileName(shot.date), ext = preferences.format.ext
+                var name = "\(base).\(ext)", number = 2
+                while files[name] != nil { name = "\(base) \(number).\(ext)"; number += 1 }
+                files[name] = packed(Render.image(shot, picture: picture), preferences.format)
+            }
+            func others(_ words: String) {
+                board.clearContents()
+                board.setString(words, forType: .string)
+                held = .words(words)
+            }
+            func holds() -> Bool {
+                switch held {
+                case .words(let words): return board.string(forType: .string) == words && board.data(forType: .png) == nil
+                case .picture(let data, _): return board.data(forType: .png) == data
+                }
+            }
+            others("start \(seed)")
+            for _ in 0..<50 {
+                steps += 1
+                let at = shots.isEmpty ? nil : Int.random(in: 0..<min(shots.count, 3), using: &chance)
+                switch Int.random(in: 0..<20, using: &chance) {
+                case 0..<7:
+                    taken += 1
+                    let picture = HandedScreen.picture(1000 + taken, width: 120, height: 80)
+                    source.picture = picture
+                    guard let shot = await Capturer.run(.screen) else { fail("no capture"); continue }
+                    shots.insert((shot, picture), at: 0)
+                    if shots.count > 6 { shots.removeLast() }
+                    if preferences.copiesAfterCapture { held = .picture(packed(picture) ?? Data(), of: shot.id) }
+                    if preferences.savesAfterCapture { note(shot, picture) }
+                case 7, 8:
+                    guard let at else { continue }
+                    marked += 1
+                    var shot = shots[at].shot
+                    if Bool.random(using: &chance) {
+                        let x = Double(Int.random(in: 0..<60, using: &chance))
+                        shot.marks.append(Mark(kind: .hide, a: CGPoint(x: x, y: 5), b: CGPoint(x: x + 30, y: 50)))
+                    } else {
+                        shot.crop = CGRect(x: Int.random(in: 0..<40, using: &chance), y: 4, width: 50, height: 40)
+                    }
+                    library.update(shot)
+                    shots[at].shot = shot
+                    // From here on the picture as it was taken goes nowhere: it has to be where it was going.
+                    if library.underway != nil { fail("marked while it was handed out") }
+                    if case .picture(_, shot.id) = held, !holds() { fail("marked before it was on the clipboard") }
+                case 9:
+                    guard let at else { continue }
+                    library.remove(shots.remove(at: at).shot.id)
+                case 10, 11: others("words \(steps)")
+                case 12:
+                    guard let at else { continue }
+                    let (shot, picture) = shots[at]
+                    if !Clipboard.copy(shot.id) { fail("not copied") }
+                    held = .picture(packed(Render.image(shot, picture: picture)) ?? Data(), of: nil)
+                case 13:
+                    guard let at else { continue }
+                    if case .failure = Exporter.save(shots[at].shot.id) { fail("not saved") }
+                    note(shots[at].shot, shots[at].picture)
+                case 14:
+                    preferences.copiesAfterCapture = Int.random(in: 0..<4, using: &chance) > 0
+                    preferences.savesAfterCapture = Bool.random(using: &chance)
+                    preferences.format = Int.random(in: 0..<4, using: &chance) == 0 ? .jpeg : .png
+                case 15:
+                    let slow = UInt32.random(in: 0..<6000, using: &chance), full = Int.random(in: 0..<3, using: &chance) == 0
+                    library.writeFile = { data, file in
+                        usleep(slow)
+                        if full { throw CocoaError(.fileWriteOutOfSpace) }
+                        try normally(data, file)
+                    }
+                case 16:
+                    let slow = UInt32.random(in: 0..<8000, using: &chance)
+                    library.inBackground { usleep(slow) }
+                case 17, 18: try? await Task.sleep(for: .milliseconds(Int.random(in: 0..<8, using: &chance)))
+                default:
+                    guard Int.random(in: 0..<3, using: &chance) == 0 else { continue }
+                    AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+                    if library.underway != nil || !holds() { fail("quit before everything was handed out") }
+                }
+                // The right thing, or nothing at all while it is on its way.
+                if !holds() {
+                    early += 1
+                    guard case .picture(_, let id?) = held, library.underway == id, board.pasteboardItems?.isEmpty != false else {
+                        fail("the wrong thing on the clipboard")
+                        continue
+                    }
+                }
+                if !shots.allSatisfy({ library.picture($0.shot.id)?.bytes() == $0.picture.bytes() }) { fail("a capture that cannot be opened") }
+            }
+            library.writeFile = normally
+            AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            if !holds() { fail("the wrong thing on the clipboard in the end") }
+            if library.waiting != 0 || library.underway != nil { fail("something still on its way in the end") }
+            let there = Dictionary(uniqueKeysWithValues: saved().map { ($0.lastPathComponent, (try? Data(contentsOf: $0)) ?? Data()) })
+            if there != files { fail("\(there.count) saved files and not the \(files.count) there should be") }
+            let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) }
+            if index != shots.map(\.shot) || library.shots != index { fail("another list of captures") }
+            for (shot, picture) in shots {
+                if (try? Data(contentsOf: library.folder.appendingPathComponent("\(shot.id).png"))) != packed(picture) { fail("a capture that is not on disk") }
+                if library.thumb(shot.id)?.bytes() != Render.thumb(shot, picture: picture)?.bytes() { fail("a small copy of something else") }
+            }
+            library.flush()
+            let names = Set(((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") })
+            if names != Set(shots.flatMap { ["\($0.shot.id).png", "\($0.shot.id).small.png"] }) { fail("a file of a capture that is gone") }
+        }
+        wrong.prefix(5).forEach { print("      \($0)") }
+        check(wrong.isEmpty, "\(steps) steps in sixty orders, \(taken) captures among them: none lost, none stale, none out of turn, each file and name as it has to be")
+        check(early > 20 && marked > 100, "and the clipboard was looked at while a capture was on its way")
+        preferences.format = .png
+        preferences.savesAfterCapture = false
+        library.clear()
+        emptySaved()
     }
 
     // MARK: Drawing

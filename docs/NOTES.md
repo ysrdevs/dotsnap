@@ -131,22 +131,21 @@ times its size. A capture with see-through parts, such as a window with its shad
 of its own.
 
 After a capture taken while the window is closed, `CardController` shows it small in the corner of the screen
-it came from, once its small copy is made and never while another capture is being taken, for six seconds, longer while the pointer is on it. The card can be dragged out as a file, and
-has buttons to copy, save and pin.
+it came from for six seconds, once its small copy is made, longer while the pointer is on it. The card can be
+dragged out as a file, and has buttons to copy, save and pin.
 
 ## Files and the clipboard
 
-Packing a whole screen takes a good part of a second, so `Capturer` does not wait for it. A new capture gets a
-`Packing`, which makes the bytes away from the main thread: the untouched picture as PNG once, for the history's
-file and for the clipboard, and for the saved file too when drawing the capture would give the same picture (a
-window with its shadow; a picture of a screen is in the screen's own colours, and a saved file is in sRGB). Whoever
-wants bytes names the capture as it stands. Once a part of it is hidden or cropped away, the untouched picture's
-bytes are for the history alone, and the clipboard and the folder get the capture as it is now.
+Packing a whole screen takes a good part of a second, so `Capturer` does not wait for it. Everything of a new
+capture is done on the library's one queue, in this order: the clipboard, the history's file, the small copy and the
+corner, the folder. One rule keeps that as safe as doing it on the spot: until a capture is everywhere it goes, the
+next one is not taken, and it is not marked, cropped or saved by hand; whoever wants to waits
+(`Library.settleNew`), and so does quitting (`Capturer.settle`). So the picture as it was taken is never handed out
+once something on it is hidden, and nothing is ever handed out in another order. What the queue leaves for the main
+thread goes through `Handback`, so that whoever waits can do it there and then.
 
-The clipboard gets the real data once it is packed, never a promise of it. Whatever the user copied after the
-capture stays, and an older capture never replaces a newer one. What the background leaves for the main thread
-goes through `Handback`, so that quitting can finish it: `Capturer.settle` waits until every capture is on the
-clipboard, in the history and in the folder. At most four captures wait to be packed; a longer burst waits for them.
+The clipboard is emptied the moment a capture is taken and gets the real data once that is packed, never a promise
+of it. Pasting in between gives nothing, and not what was copied before. Whatever the user copies in between stays.
 
 `Clipboard.copy` puts PNG and TIFF data on the pasteboard. `Exporter.save` writes `Dotsnap <date> at <time>`
 as PNG or JPEG into the chosen folder, never over a file that is there. JPEG has no see-through parts, so what
@@ -213,7 +212,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, a capture's way to the clipboard and the
-folder with a slow disk, a full one and an app that quits, every kind of mark drawn and read
+folder with a slow disk, a full one and an app that quits, all of that and more in sixty orders drawn from fixed
+seeds, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
 made-up pointer, pins, the corner card, the window and settings, the welcome page and its two permissions,
 what happens without permission, how long

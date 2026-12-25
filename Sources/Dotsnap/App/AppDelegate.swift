@@ -39,10 +39,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Capturer.taken = { shot, screen in
             // Whoever has taken a capture needs no welcome any more.
             if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
-            // With the window open the capture is already in front of the user, and only the newest one is shown.
+            // With the window open the capture is already in front of the user.
             // The window is looked for and not asked: asking makes it, which takes a moment.
             let isOpen = NSApp.windows.contains { $0 is StudioWindow && $0.isVisible }
-            if Preferences.shared.showsCard, !isOpen, Library.shared.shots.first?.id == shot.id { CardController.shared.show(shot, on: screen) }
+            if Preferences.shared.showsCard, !isOpen { CardController.shared.show(shot, on: screen) }
         }
         // Pinned pictures are there to be seen, so they stay in. Everything else of the app's own stays out.
         LiveScreen.hidden = { own(NSApp.windows, leavingIn: PinController.shared.windowNumbers) }

@@ -33,12 +33,11 @@ enum Capturer {
             needsPermission()
             return nil
         }
+        // One at a time: the last capture is everywhere it goes before the next one is taken.
+        Library.shared.settleNew()
         busy = true
         lastError = nil
-        defer {
-            busy = false
-            tell()
-        }
+        defer { busy = false }
         do {
             let source = Screens.source
             let screens = source.screens()
@@ -80,48 +79,39 @@ enum Capturer {
     }
 
     private static func finish(_ picture: CGImage, mode: CaptureMode, source: String, scale: CGFloat, on screen: ScreenInfo) -> Shot {
-        let preferences = Preferences.shared
-        let turn = preferences.copiesAfterCapture ? Clipboard.turn() : nil
-        let format = preferences.savesAfterCapture ? preferences.format : nil
-        // Nothing here waits for the picture to be packed: the clipboard and the files get it a moment later.
-        let packing = Library.shared.take(picture, mode: mode, source: source, scale: Double(scale), savedAs: format) { packing in
-            if let turn { Clipboard.copy(packing, turn) }
+        let preferences = Preferences.shared, library = Library.shared
+        let claim = preferences.copiesAfterCapture ? Clipboard.claim() : nil
+        let format = preferences.savesAfterCapture ? preferences.format : nil, folder = preferences.saveFolder
+        // The rest is done in the background in this order: the clipboard, the history, the corner, the folder.
+        // So whoever sees the capture in the corner can paste it.
+        let shot = library.add(picture, mode: mode, source: source, scale: Double(scale)) { png in
+            guard let claim else { return }
+            let tiff = PictureFile.tiff(picture, scale: Double(scale))
+            Handback.leave { Clipboard.fill(claim, png: png, tiff: tiff) }
         }
-        if let format {
-            Exporter.save(packing, as: format, to: preferences.saveFolder) { result in
-                if case .failure(let failure) = result { lastError = failure.localizedDescription }
+        library.underway = shot.id
+        let hasThumb = library.hasThumb(shot.id)
+        library.inBackground {
+            let thumb = hasThumb ? nil : Render.thumb(shot, picture: picture)
+            Handback.leave {
+                if let thumb { library.keep(newThumb: thumb, for: shot.id) }
+                taken(shot, screen)
             }
-        }
-        let shot = packing.shot
-        Library.shared.makeThumb(packing) {
-            untold.append((shot, screen))
-            tell()
+            if let format {
+                Exporter.save(shot, picture, as: format, to: folder) { result in
+                    if case .failure(let failure) = result { lastError = failure.localizedDescription }
+                }
+            }
+            Handback.leave { library.underway = nil }
         }
         return shot
-    }
-
-    /// New captures `taken` has not been called with yet.
-    private static var untold: [(Shot, ScreenInfo)] = []
-
-    /// Not while another capture is being taken: what is put on the screen then could end up in its picture.
-    private static func tell() {
-        guard !busy else { return }
-        let ready = untold
-        untold = []
-        ready.forEach { taken($0.0, $0.1) }
     }
 
     /// Waits until every capture taken so far is on the clipboard, in the history and in the folder, each as
     /// far as it is meant to be. For checks, and before the app quits.
     static func settle() {
-        func wait() {
-            repeat {
-                Library.shared.flush()
-                Exporter.flush()
-            } while Handback.take()
-        }
-        wait()
-        if Library.shared.writeAgain() { wait() }
+        Library.shared.settle()
+        if Library.shared.writeAgain() { Library.shared.settle() }
     }
 
     /// Says what went wrong. A scratch home shows nothing: the words are kept for the checks.

@@ -94,9 +94,6 @@ struct Shot: Codable, Equatable, Identifiable {
     /// The part that is shown, copied and saved.
     var frame: CGRect { (crop ?? full).intersection(full) }
 
-    /// Nothing is drawn on it and nothing is cut away: it is the picture as it was taken.
-    var isUntouched: Bool { marks.isEmpty && crop == nil }
-
     var title: String {
         switch mode {
         case .area: return "Area"

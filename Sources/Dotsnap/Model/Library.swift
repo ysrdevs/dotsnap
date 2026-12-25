@@ -18,6 +18,8 @@ final class Library {
     private var pictures: [String: CGImage] = [:]
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
+    /// Captures marked or cropped in this run: the file of their small copy may still be the one from before.
+    private var changed: Set<String> = []
     private var veils: [String: Veil] = [:]
     /// A capture whose file is not known to be on disk: this is the only copy of it there is.
     private struct Unwritten {
@@ -29,16 +31,14 @@ final class Library {
     private var unwritten: [String: Unwritten] = [:]
     /// How many captures have no file yet. For checks.
     var waiting: Int { unwritten.count }
-    /// New captures that are still being packed for somebody, for as long as they are.
-    private let underway = NSMapTable<NSString, Packing>.strongToWeakObjects()
+    /// The new capture that is not yet everywhere it goes: the clipboard, its file here, the folder. There is
+    /// never more than one, and it is not marked, cropped or saved by hand before it is.
+    var underway: String?
     /// Writes a capture's picture. Checks put a slow or a full disk in its place.
     var writeFile: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
-    /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
+    /// Everything that is done with a capture away from the main thread is done here, one thing after another
+    /// in the order it was asked for: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
-
-    private let room = DispatchSemaphore(value: Packing.most)
-    /// Small copies of new captures, one at a time: each needs room for a whole screen while it is made.
-    private let thumber = DispatchQueue(label: "com.ysr.dotsnap.thumbs", qos: .userInitiated)
 
     private init() {
         folder = App.home.appendingPathComponent("Captures", isDirectory: true)
@@ -76,40 +76,45 @@ final class Library {
         writer.sync {}
     }
 
+    /// Waits for that too, and does what it left for the main thread.
+    func settle() {
+        repeat { flush() } while Handback.take()
+    }
+
+    /// Waits for the new capture that is still on its way, if there is one.
+    func settleNew() {
+        if underway != nil { settle() }
+    }
+
     /// Takes in a new capture, puts it first and chooses it.
     @discardableResult
     func add(_ picture: CGImage, mode: CaptureMode, source: String, scale: Double, date: Date = Date()) -> Shot {
-        take(picture, mode: mode, source: source, scale: scale, date: date).shot
+        add(picture, mode: mode, source: source, scale: scale, date: date) { _ in }
     }
 
-    /// The same for a capture just taken, which others wait for too: `packed` is called away from the main
-    /// thread as soon as the picture is packed. `format` is the kind of file it is saved as by itself, if it is.
-    func take(_ picture: CGImage, mode: CaptureMode, source: String, scale: Double, date: Date = Date(), savedAs format: FileFormat? = nil, packed: @escaping (Packing) -> Void = { _ in }) -> Packing {
+    /// The same for a capture just taken. `packed` gets the untouched picture as PNG, away from the main
+    /// thread, before that is written.
+    func add(_ picture: CGImage, mode: CaptureMode, source: String, scale: Double, date: Date = Date(), packed: @escaping (Data) -> Void) -> Shot {
         let shot = Shot(date: date, mode: mode, source: source, width: picture.width, height: picture.height, scale: scale)
         shots.insert(shot, at: 0)
         remember(picture, for: shot.id)
-        let packing = Packing(shot, picture: picture, savedAs: format)
-        underway.setObject(packing, forKey: shot.id as NSString)
-        unwritten[shot.id] = Unwritten(picture: picture)
         writeAgain()
-        room.wait()
+        unwritten[shot.id] = Unwritten(picture: picture)
         let file = pictureFile(shot.id), id = shot.id, writeFile = writeFile
-        inBackground { [room] in
-            defer { room.signal() }
-            let png = packing.untouched()
-            packed(packing)
+        inBackground {
+            let png = PictureFile.data(picture, format: .png, scale: scale)
+            if let png { packed(png) }
             let written = Self.write(png, to: file, writeFile)
-            packing.used()
             Handback.leave { Library.shared.wrote(id, written, written ? nil : png) }
         }
         trim()
         keep()
         // Choosing it is what announces it.
         selected = shot.id
-        return packing
+        return shot
     }
 
-    /// Packing for somebody who is waiting, in line with the files.
+    /// Does something with a capture away from the main thread, after everything asked for before it.
     func inBackground(_ work: @escaping () -> Void) {
         writer.async(qos: .userInitiated, flags: .enforceQoS) { autoreleasepool { work() } }
     }
@@ -201,7 +206,7 @@ final class Library {
     /// A small copy for the list, with the marks on it.
     func thumb(_ id: String) -> CGImage? {
         if let made = thumbs[id] { return made }
-        if let read = PictureFile.read(thumbFile(id)) {
+        if !changed.contains(id), let read = PictureFile.read(thumbFile(id)) {
             thumbs[id] = read
             return read
         }
@@ -218,27 +223,23 @@ final class Library {
         }
     }
 
-    /// Has a new capture's small copy made away from the main thread and then does `done`: at once when the
-    /// list has made it already.
-    func makeThumb(_ packing: Packing, then done: @escaping @MainActor () -> Void) {
-        let shot = packing.shot
-        guard thumbs[shot.id] == nil else { return done() }
-        thumber.async {
-            let made = autoreleasepool { Render.thumb(shot, picture: packing.picture) }
-            Handback.leave {
-                // One made before a mark was drawn is of no use any more, and nor is one of a deleted capture.
-                if let made, self.shot(shot.id) == shot, self.thumbs[shot.id] == nil { self.keep(thumb: made, for: shot.id) }
-                done()
-            }
-        }
+    /// Whether a capture has its small copy already: the list makes one at once when there is a list.
+    func hasThumb(_ id: String) -> Bool { thumbs[id] != nil }
+
+    /// Takes in a small copy of a capture as it was taken, made in the background. One of a capture that was
+    /// deleted meanwhile is of no use any more.
+    func keep(newThumb made: CGImage, for id: String) {
+        if thumbs[id] == nil, shot(id) != nil { keep(thumb: made, for: id) }
     }
 
-    /// Keeps a capture's marks and cropping after a change.
+    /// Keeps a capture's marks and cropping after a change. A new capture is first handed out as it was taken,
+    /// so the picture without what is drawn on it now goes nowhere after this.
     func update(_ shot: Shot) {
+        settleNew()
         guard let at = shots.firstIndex(where: { $0.id == shot.id }), shots[at] != shot else { return }
         shots[at] = shot
-        underway.object(forKey: shot.id as NSString)?.shot = shot
         thumbs[shot.id] = nil
+        changed.insert(shot.id)
         let small = thumbFile(shot.id)
         writer.async { try? FileManager.default.removeItem(at: small) }
         keep()
@@ -279,6 +280,7 @@ final class Library {
         unwritten[id] = nil
         veils[id] = nil
         thumbs[id] = nil
+        changed.remove(id)
         recent.removeAll { $0 == id }
         let files = [pictureFile(id), thumbFile(id)]
         writer.async { files.forEach { try? FileManager.default.removeItem(at: $0) } }
