@@ -90,6 +90,10 @@ A small copy never shows a capture as it was before a change: after one it is ma
 now, and its old file, which a busy disk may still hold for a moment, is not read again in that run. The old file
 is taken away before the new marks are written, and a new one is written after them.
 
+Files are written one after another off the main thread, and nothing waits for them but quitting. The room
+they take, shown in Settings, is counted in the same line after the writes ahead of it (`Library.measure`), and
+the row says it when it is known. It is counted again whenever a file comes into the folder or leaves it.
+
 ## Drawing
 
 `Render` is the one place marks are drawn. The canvas, the clipboard, a saved file, a pinned picture and the

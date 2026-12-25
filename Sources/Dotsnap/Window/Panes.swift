@@ -381,7 +381,9 @@ final class SettingsPane: FlippedView {
     let keep = MenuButton("50")
     let clearAll = QuietButton("Clear History")
     let check = QuietButton("Check Now")
-    private var historyRow: SettingRow?
+    private(set) var historyRow: SettingRow?
+    /// The room last measured, and the captures it was measured for.
+    private(set) var room: (kept: [String], bytes: Int64)?
     private var loginRow: SettingRow?
     private var colourRow: SettingRow?
     private var colours: [Accent: Swatchlike] = [:]
@@ -534,8 +536,9 @@ final class SettingsPane: FlippedView {
         NotificationCenter.default.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
-        NotificationCenter.default.addObserver(forName: Library.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.isHidden == false { self?.refresh() } }
+        // The small copies may be written after the captures they are of, so the room is counted again.
+        Library.shared.watchFiles { [weak self] in
+            if self?.isHidden == false { self?.measureRoom() }
         }
     }
 
@@ -562,9 +565,9 @@ final class SettingsPane: FlippedView {
         format.title = preferences.format.title
         folder.title = Exporter.folderWords(preferences.saveFolder)
         keep.title = "\(preferences.historyLimit) captures"
-        let count = Library.shared.shots.count
-        historyRow?.name.stringValue = count == 0 ? "Nothing kept yet" : "\(count) \(count == 1 ? "capture" : "captures"), \(Words.size(Library.shared.bytes))"
-        clearAll.isEnabled = count > 0
+        sayRoom()
+        measureRoom()
+        clearAll.isEnabled = !Library.shared.shots.isEmpty
         let state = LoginItem.state
         login.isOn = state != .off
         loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
@@ -587,6 +590,24 @@ final class SettingsPane: FlippedView {
         }
         groups.forEach { group in group.rows.forEach { $0.needsLayout = true } }
         needsLayout = true
+    }
+
+    /// Says how many captures are kept, and the room they take once that is known for these very captures.
+    private func sayRoom() {
+        let kept = Library.shared.shots.map(\.id)
+        var words = kept.isEmpty ? "Nothing kept yet" : "\(kept.count) \(kept.count == 1 ? "capture" : "captures")"
+        if !kept.isEmpty, let room, room.kept == kept { words += ", \(Words.size(room.bytes))" }
+        historyRow?.name.stringValue = words
+    }
+
+    /// Asks for the room again. The answer goes with the captures it was asked for: one that comes after the
+    /// history has changed is not shown.
+    private func measureRoom() {
+        let kept = Library.shared.shots.map(\.id)
+        Library.shared.measure { [weak self] bytes in
+            self?.room = (kept, bytes)
+            self?.sayRoom()
+        }
     }
 
     /// Asks before every kept capture goes. Saved files are not touched.

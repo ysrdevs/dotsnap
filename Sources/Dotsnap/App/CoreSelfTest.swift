@@ -67,6 +67,26 @@ enum CoreSelfTest {
         abs(a.x - b.x) <= slack && abs(a.y - b.y) <= slack
     }
 
+    /// The room the history's files take, added up here and now.
+    private static func folderBytes() -> Int64 {
+        let folder = Library.shared.folder
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.reduce(0) { sum, name in
+            let facts = try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(name).path)
+            return sum + ((facts?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    /// A large picture of noise, which takes a good while to pack.
+    private static func noise(_ width: Int, _ height: Int, seed: UInt32) -> CGImage {
+        var state = seed
+        let bytes = Data((0..<width * height * 4).map { _ in
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5
+            return UInt8(truncatingIfNeeded: state)
+        })
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: CGDataProvider(data: bytes as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
     private static func clipboardSize() -> CGSize? {
         guard let data = Clipboard.board.data(forType: .png), let rep = NSBitmapImageRep(data: data) else { return nil }
         return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
@@ -91,7 +111,7 @@ enum CoreSelfTest {
         await captures()
         await captureButton()
         await screenLetGo()
-        history()
+        await history()
         marks()
         arrows()
         files()
@@ -102,6 +122,7 @@ enum CoreSelfTest {
         await card()
         windowAndSettings()
         await list()
+        await room()
         welcome()
         await about()
         await permission()
@@ -598,7 +619,7 @@ enum CoreSelfTest {
         Library.shared.selected = Library.shared.shots.first?.id
     }
 
-    private static func history() {
+    private static func history() async {
         let library = Library.shared
         let before = library.shots
         check(before.count >= 8 && before.first?.mode == .screen, "the history has every capture, the newest first")
@@ -634,7 +655,8 @@ enum CoreSelfTest {
         check(library.shots.count == 20, "the history keeps as many captures as it is told to")
         let pictures = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") && !$0.hasSuffix(".small.png") }
         check(pictures.count == 20, "and no files of the ones it let go")
-        check(library.bytes > 0, "it knows how much room they take")
+        let room = await withCheckedContinuation { known in library.measure { known.resume(returning: $0) } }
+        check(room > 0 && room == folderBytes(), "it knows how much room they take")
         Preferences.shared.historyLimit = 50
 
         library.clear()
@@ -1810,6 +1832,83 @@ enum CoreSelfTest {
         }.count
         check(pairs.all.count > 100 && wrong == 0, "nor is there one between two steps of the writing (\(pairs.looks) looks, \(pairs.all.count) states, \(wrong) wrong)")
         library.clear()
+    }
+
+    /// Settings says how much room the captures take, and nobody waits for a capture to be packed for it.
+    private static func room() async {
+        let main = MainWindow.shared
+        let library = Library.shared
+        let settings = main.root.settings
+        func words() -> String { settings.historyRow?.name.stringValue ?? "" }
+        func file(_ shot: Shot) -> URL { library.folder.appendingPathComponent("\(shot.id).png") }
+        func written(_ shot: Shot) -> Bool { FileManager.default.fileExists(atPath: file(shot).path) }
+        func right(_ count: String) -> String { "\(count), \(Words.size(folderBytes()))" }
+        /// Nothing is written until it is signalled, or for five seconds: whoever waits for a file gets it, and is found out.
+        func slowDisk() -> DispatchSemaphore {
+            let go = DispatchSemaphore(value: 0)
+            library.inLine { _ = go.wait(timeout: .now() + 5) }
+            return go
+        }
+        library.clear()
+        main.show(.settings)
+        check(words() == "Nothing kept yet", "with nothing kept Settings says so")
+
+        // Two large captures one after the other, with Settings open: each is counted at once and packs on its own.
+        let disk = slowDisk()
+        let first = library.add(noise(3000, 2000, seed: 7), mode: .area, source: "Test", scale: 2)
+        check(!written(first) && words() == "1 capture", "a capture is counted in Settings before it is packed, and no room is claimed for it yet")
+        let second = library.add(noise(3000, 2000, seed: 8), mode: .area, source: "Test", scale: 2)
+        check(!written(second) && words() == "2 captures", "and the next one too")
+        disk.signal()
+        var least = Int64.max
+        let told = await until {
+            if words().contains(",") { least = min(least, settings.room?.bytes ?? 0) }
+            return written(second) && words() == right("2 captures")
+        }
+        let pictures = [first, second].reduce(0) { $0 + Int64((try? Data(contentsOf: file($1)))?.count ?? 0) }
+        check(told, "the room is said once both are written")
+        check(least >= pictures, "and the room of the first alone, known in between, is never shown")
+
+        // The same captures again keep their number on show while it is counted anew.
+        library.flush()
+        await until { words() == right("2 captures") }
+        let shown = words()
+        settings.refresh()
+        check(words() == shown, "asked again, the number stays where it is")
+
+        // A small copy that comes long after its capture, with nothing said about it.
+        let late = library.folder.appendingPathComponent("late.small.png")
+        DispatchQueue.global().async { try? Data(count: 5_000_000).write(to: late, options: .atomic) }
+        let more = await until { FileManager.default.fileExists(atPath: late.path) && words() != shown && words() == right("2 captures") }
+        check(more, "a file that comes late is counted when it comes")
+        try? FileManager.default.removeItem(at: late)
+        let less = await until { words() == right("2 captures") }
+        check(less, "and no more once it is gone")
+
+        library.remove(second.id)
+        check(words() == "1 capture", "a number for captures that are gone is taken away at once")
+        let fresh = await until { !written(second) && words() == right("1 capture") }
+        check(fresh, "and the new one follows")
+        library.clear()
+        check(words() == "Nothing kept yet", "an emptied history has no room to speak of")
+        await wait(0.1)
+        check(words() == "Nothing kept yet", "nor when a late answer comes")
+
+        // Closed on Settings, a capture is not waited for either, and the app quits the moment it is taken.
+        main.close()
+        let busy = slowDisk()
+        let last = library.add(noise(3000, 2000, seed: 9), mode: .area, source: "Test", scale: 2)
+        check(!written(last), "with the window closed on Settings nobody waits for a capture either")
+        busy.signal()
+        NSApp.delegate?.applicationWillTerminate?(Notification(name: NSApplication.willTerminateNotification))
+        let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))) ?? Data()
+        check(PictureFile.read(file(last))?.width == 3000 && (try? JSONDecoder().decode([Shot].self, from: index))?.first?.id == last.id, "quitting right after a capture still leaves all of it on disk")
+        Hotkeys.apply()
+        main.show()
+        let again = await until { words() == right("1 capture") }
+        check(main.root.pane == .settings && again, "opened again, Settings has the room right")
+        library.clear()
+        main.close()
     }
 
     /// The page a new user sees first, and the same permissions in Settings.
