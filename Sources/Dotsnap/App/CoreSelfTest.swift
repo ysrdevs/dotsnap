@@ -87,6 +87,7 @@ enum CoreSelfTest {
         geometry()
         madeUpScreen()
         await captures()
+        await captureButton()
         await menuGone()
         await oneList()
         history()
@@ -441,20 +442,24 @@ enum CoreSelfTest {
         let start = ProcessInfo.processInfo.systemUptime
         await watch.gone()
         check(!watch.isOpen && ProcessInfo.processInfo.systemUptime - start >= MenuWait.longest, "a menu that closed long ago does not count as seen")
+    }
 
-        // The first button a new user sees has no menu to wait for.
-        var looked = 0
-        source.ownMenu = { looked += 1; return false }
+    /// The first button a new user sees has no menu to wait for, and its window is not in the picture.
+    private static func captureButton() async {
+        guard let source else { return }
         let grabs = source.grabs
         EmptyPane().start.action?()
+        // Turns, not time: however busy the Mac is, a capture that waits for nothing is under way after a few.
+        for _ in 0..<20 where !Capturer.busy { await Task.yield() }
+        check(Capturer.busy, "the button in the empty window captures at once")
         await until { OverlayController.shared.isOpen }
-        check(source.grabs == grabs + 1 && looked == 0, "the button in the empty window captures at once and waits for no menu")
+        check(source.grabs == grabs + 1 && OverlayController.shared.isOpen, "and an area can be chosen")
         OverlayController.shared.cancel()
         await until { !Capturer.busy }
         let window = NSWindow(contentRect: CGRect(x: -40_000, y: -40_000, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()
-        check(window.screenNumber.map { LiveScreen.hidden().contains($0) } == true, "and the window it is in is left out of the picture, as every window of the app's own is")
+        check(window.screenNumber.map { LiveScreen.hidden().contains($0) } == true, "the window it is in is left out of the picture, as every window of the app's own is")
         window.orderOut(nil)
     }
 
