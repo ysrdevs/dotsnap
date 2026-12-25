@@ -155,6 +155,63 @@ final class DotDisplayLayer: CALayer {
     }
 }
 
+/// The field of dots of a well: the same picture `Dots.field` draws, put together from one small picture of
+/// dots repeated in layers. Another size shows more or less of them, and draws nothing.
+final class DotFieldLayer: CALayer {
+    static let pitch: CGFloat = 10
+    static let color = RGB.white.cg(0.04)
+    /// How far one of the small pictures reaches: so many whole dots each way.
+    static let reach = pitch * 32
+    private var tile: (image: CGImage?, scale: CGFloat)?
+    private var columns = 0
+    private var rows = 0
+
+    override init() {
+        super.init()
+        contentsGravity = .topLeft
+        actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "sublayers": NSNull()]
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Covers `bounds` with as many whole dots as fit, in the middle of it.
+    func fill(_ bounds: CGRect, scale: CGFloat) {
+        contentsScale = scale
+        // The small pictures meet to the pixel only where a point is whole pixels and the well ends on one, as
+        // on every screen. Anything else, such as a debug scale of 1.5, is drawn whole.
+        let pixels = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        let fits = scale == scale.rounded() && pixels.width == pixels.width.rounded() && pixels.height == pixels.height.rounded()
+        masksToBounds = fits
+        guard fits else {
+            sublayers = nil
+            (tile, columns, rows) = (nil, 0, 0)
+            frame = bounds
+            contents = Dots.field(size: bounds.size, pitch: Self.pitch, scale: scale, color: Self.color)
+            return
+        }
+        contents = nil
+        if tile?.scale != scale {
+            (columns, rows) = (0, 0)
+            tile = (Dots.field(size: CGSize(width: Self.reach, height: Self.reach), pitch: Self.pitch, scale: scale, color: Self.color), scale)
+        }
+        // Where the dots are, and no further: what the small pictures hold past the last whole dot is cut off.
+        let place = Dots.FieldLayout(size: bounds.size, pitch: Self.pitch).frame
+        frame = place.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        let across = Int((place.width / Self.reach).rounded(.up)), down = Int((place.height / Self.reach).rounded(.up))
+        guard across > columns || down > rows else { return }
+        columns = max(across, columns)
+        rows = max(down, rows)
+        sublayers = (0..<columns * rows).map { index in
+            let layer = CALayer.plain()
+            layer.contentsScale = scale
+            layer.contents = tile?.image
+            layer.frame = CGRect(x: CGFloat(index % columns) * Self.reach, y: CGFloat(index / columns) * Self.reach, width: Self.reach, height: Self.reach)
+            return layer
+        }
+    }
+}
+
 extension NSImage {
     /// The picture as a bitmap at `scale`, drawn at its own size (or at `size` when given).
     func bitmap(scale: CGFloat, size: CGSize? = nil) -> CGImage? {

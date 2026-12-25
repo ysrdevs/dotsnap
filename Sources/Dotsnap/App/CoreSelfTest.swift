@@ -82,6 +82,7 @@ enum CoreSelfTest {
             return 1
         }
         kit()
+        wellOfDots()
         check(!Preferences.shared.welcomed && AppDelegate.firstPane == .welcome, "a new home has not been welcomed yet: the window opens on the welcome page")
         shortcuts()
         geometry()
@@ -123,6 +124,49 @@ enum CoreSelfTest {
         preferences.format = .png
         let kept = (try? Data(contentsOf: App.home.appendingPathComponent("settings.plist"))).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
         check(kept?["format"] as? String == "png", "settings of a scratch home are a file in it")
+    }
+
+    /// The dots behind the picture, against the same field drawn whole.
+    private static func wellOfDots() {
+        let field = DotFieldLayer(), canvas = CALayer.plain(), whole = CALayer.plain()
+        canvas.isGeometryFlipped = true
+        whole.contentsGravity = .topLeft
+        /// Whether both come out the same at a size, on ground with colour in it, and whether there were dots.
+        func same(_ size: CGSize, _ scale: CGFloat) -> Bool {
+            let bounds = CGRect(origin: .zero, size: size)
+            func seen(_ layer: CALayer) -> [UInt8]? {
+                Dots.bitmap(size: size, scale: scale) { context in
+                    context.setFillColor(Look.well.cg())
+                    context.fill(bounds)
+                    context.clip(to: bounds)
+                    layer.render(in: context)
+                }?.bytes()
+            }
+            withoutAnimation {
+                field.fill(bounds, scale: scale)
+                whole.frame = bounds
+                whole.contentsScale = scale
+                whole.contents = Dots.field(size: size, pitch: 10, scale: scale, color: RGB.white.cg(0.04))
+                canvas.frame = bounds
+            }
+            canvas.sublayers = [field]
+            let made = seen(canvas)
+            canvas.sublayers = [whole]
+            let drawn = seen(canvas)
+            guard let made, let drawn else { return false }
+            return made == drawn && (size.width < 20 || size.height < 20 || Set(drawn).count > 6)
+        }
+        let sizes = [(884, 580), (877, 575), (640, 320), (641, 319), (1300, 900), (7, 5), (333, 1001), (330, 960), (885, 581)].map { CGSize(width: $0.0, height: $0.1) }
+        for scale in [1, 2] as [CGFloat] {
+            check(sizes.allSatisfy { same($0, scale) }, "the dots of the well are to the pixel the field drawn whole, at \(Int(scale))x and any size")
+        }
+        check(same(CGSize(width: 884.5, height: 580.5), 2), "and at half a point")
+        let tile = field.sublayers?.first?.contents as AnyObject?, count = field.sublayers?.count
+        check(tile != nil && field.contents == nil, "they are one small picture, repeated")
+        withoutAnimation { for step in 1...200 { field.fill(CGRect(x: 0, y: 0, width: 884 - step, height: 580 - step), scale: 2) } }
+        check(field.sublayers?.count == count && field.sublayers?.allSatisfy { ($0.contents as AnyObject?) === tile } == true, "a window being resized draws none of them again")
+        check(same(CGSize(width: 884, height: 580), 1) && field.sublayers?.first?.contents as AnyObject? !== tile, "a screen of another kind has dots of its own")
+        check(same(CGSize(width: 884, height: 580), 1.5) && field.sublayers == nil && same(CGSize(width: 884, height: 580), 2) && field.contents == nil, "at a scale where a dot is no whole number of pixels the field is drawn whole, and is right again after")
     }
 
     private static func shortcuts() {

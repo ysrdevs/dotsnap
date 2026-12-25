@@ -33,6 +33,9 @@ extension Dots {
             top = ((size.height - CGFloat(rows) * pitch) / 2).rounded()
         }
 
+        /// The part of the field that has dots.
+        var frame: CGRect { CGRect(x: left, y: top, width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch) }
+
         func origin(column: Int, row: Int, diameter: CGFloat) -> CGPoint {
             let offset = (pitch - diameter) / 2
             return CGPoint(x: left + CGFloat(column) * pitch + offset, y: top + CGFloat(row) * pitch + offset)

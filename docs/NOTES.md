@@ -98,6 +98,9 @@ dragged, and undo and redo as whole earlier states. `CanvasView` shows it: the p
 marks made by dragging, text typed in place, a chosen mark moved by its body and reshaped by its handles.
 A capture opens with Select as its tool, not a drawing one: a click on a picture just opened draws nothing.
 
+The dots behind the picture are one small picture of 32 by 32 dots, repeated in layers (`DotFieldLayer`), so a
+window being resized moves and uncovers them and draws none.
+
 ### A closer look
 
 Left alone the picture is fitted into the pane and never shown larger than it was on screen (`fit`). Scrolling,
