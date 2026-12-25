@@ -82,11 +82,9 @@ capture can be opened later and its marks moved or taken off: nothing is ever dr
 The crop is kept the same way, as a rectangle. The history holds the last 20, 50 or 100; older ones are
 deleted with their files. Files the user saved elsewhere are theirs and are never touched.
 
-The small copy is made in the background, two at a time and those in view first, for a new capture as well
-(`makeThumbs`); until it is there the row shows a plain well. It never shows a capture as it was before a
-change: `update` counts the changes, and what was begun under another count is thrown away. The old file is
-taken away before the new marks are written, and a new one is written after them, so whenever the app stops,
-a small file on disk goes with the marks on disk. After a change that file is not read again in the same run.
+A small copy never shows a capture as it was before a change: after one it is made from the marks as they are
+now, and its old file, which a busy disk may still hold for a moment, is not read again in that run. The old file
+is taken away before the new marks are written, and a new one is written after them.
 
 ## Drawing
 
@@ -203,7 +201,8 @@ DOTSNAP_HOME=/tmp/dotsnap-check DOTSNAP_STILL=1 build/Dotsnap.app/Contents/MacOS
 `core` covers the dot kit, shortcuts and their words, the sums that turn places on a screen into pixels, the
 made-up screen, every way of capturing on it, the history and its files, every kind of mark drawn and read
 back pixel by pixel, PNG and JPEG written and read, the editor with undo and redo, the canvas worked with a
-made-up pointer, pins, the corner card, the window and settings, the list and its small pictures through hundreds of changes in no order, the welcome page and its two permissions,
+made-up pointer, pins, the corner card, the window and settings, the list and its small pictures through
+hundreds of changes in no order, the welcome page and its two permissions,
 what happens without permission, how long
 drawing takes, and at the end that nothing was asked of macOS.
 

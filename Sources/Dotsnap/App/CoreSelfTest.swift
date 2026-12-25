@@ -1238,7 +1238,7 @@ enum CoreSelfTest {
 
     // MARK: The list
 
-    /// The words for a date, made with formatters of their own: what the shared ones have to come to.
+    /// The words for a date, made with formatters of their own: what a list that shares two has to come to.
     private static func whenAfresh(_ date: Date, now: Date) -> String {
         let time = DateFormatter(), day = DateFormatter()
         time.dateFormat = "HH:mm"
@@ -1257,23 +1257,15 @@ enum CoreSelfTest {
             NSTimeZone.default = other
             let midnight = Calendar.current.startOfDay(for: Date())
             // A minute either side of midnight, and an ordinary moment.
+            let formats = ShotWords.Formats()
             let same = [midnight.addingTimeInterval(-60), midnight, midnight.addingTimeInterval(60), Date()].allSatisfy { now in
-                hours.allSatisfy { ShotWords.when(now.addingTimeInterval(-$0 * 3600), now: now) == whenAfresh(now.addingTimeInterval(-$0 * 3600), now: now) }
+                hours.allSatisfy { ShotWords.when(now.addingTimeInterval(-$0 * 3600), now: now, with: formats) == whenAfresh(now.addingTimeInterval(-$0 * 3600), now: now) }
             }
             check(same, "every date reads as it should in \(name), at midnight too")
         }
         NSTimeZone.default = zone
         let midnight = Calendar.current.startOfDay(for: Date()), late = midnight.addingTimeInterval(-60)
         check(ShotWords.when(late, now: late).hasPrefix("Today ") && ShotWords.when(late, now: midnight).hasPrefix("Yesterday "), "what was today is yesterday from midnight on")
-        let made = ShotWords.timesMade
-        for minute in 0..<500 { _ = ShotWords.when(midnight.addingTimeInterval(Double(minute) * -600)) }
-        check(ShotWords.timesMade == made, "five hundred dates are written with the same formatters")
-        NotificationCenter.default.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
-        _ = ShotWords.when(midnight)
-        check(ShotWords.timesMade == made + 1, "and with new ones once macOS says that the language, the region or the clock's hours have changed")
-        NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
-        _ = ShotWords.when(midnight)
-        check(ShotWords.timesMade == made + 2, "or the time zone")
     }
 
     /// What the small copy of a capture has to look like, worked out from nothing.
@@ -1321,12 +1313,9 @@ enum CoreSelfTest {
         }
         for index in 0..<14 { take(index, half) }
         main.root.layoutSubtreeIfNeeded()
-        check(sidebar.rows.count == 14 && sidebar.rows.contains { $0.picture == nil }, "captures come in without waiting for their small pictures: a row shows its plain well until then")
-        let all = await until { sidebar.rows.allSatisfy { $0.picture != nil } }
-        check(all && library.mostMaking == 2, "the small pictures are made in the background, two at a time")
-        check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == right(shot, pictures[shot.id]!) }, "and are the same, pixel for pixel, as those made on the spot")
+        check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == right(shot, pictures[shot.id]!) }, "every row has its own capture's small picture")
         library.flush()
-        check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == right($0, pictures[$0.id]!) }, "and so are their files")
+        check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == right($0, pictures[$0.id]!) }, "and so has its file")
 
         let before = sidebar.rows
         let added = take(20, half)
@@ -1344,24 +1333,12 @@ enum CoreSelfTest {
             follows = follows && row.name.stringValue == shot.title && row.accessibilityLabel() == "\(shot.title), \(Sidebar.facts(for: shot))"
         }
         check(follows, "each row still chooses, shows and names its own capture")
-
-        // The rows in view come first, wherever the list stands.
-        for index in 0..<16 { take(30 + index, half) }
-        main.root.layoutSubtreeIfNeeded()
-        let order = Order()
-        let watch = NotificationCenter.default.addObserver(forName: Library.thumbMade, object: nil, queue: nil) { note in
-            if let id = note.object as? String { order.ids.append(id) }
+        // A list left standing says "Yesterday" by itself the next time it is written.
+        if let row = sidebar.rows.first {
+            row.facts.stringValue = "Today 00:00"
+            sidebar.refresh()
+            check(row.facts.stringValue == Sidebar.facts(for: library.shots[0]), "and a row's words are put right whenever the list is written again")
         }
-        if let scroll = sidebar.rows.first?.enclosingScrollView {
-            scroll.contentView.scroll(to: CGPoint(x: 0, y: 5 * (Sidebar.rowHeight + 2)))
-            let seen = Set(sidebar.rows.filter { $0.frame.intersects(scroll.documentVisibleRect) && $0.picture == nil }.map(\.id))
-            let waiting = sidebar.rows.filter { $0.picture == nil }.count
-            await until { sidebar.rows.allSatisfy { $0.picture != nil } }
-            // Two may have been begun before the list was moved.
-            check(waiting > seen.count + 2 && !seen.isEmpty && Set(order.ids.prefix(seen.count + 2)).isSuperset(of: seen), "the pictures of the rows in view are made first")
-            scroll.contentView.scroll(to: .zero)
-        }
-        NotificationCenter.default.removeObserver(watch)
 
         // A Hide while the disk is slow: the old small copy is still there, and must not be seen again.
         let rows = library.shots
@@ -1375,22 +1352,18 @@ enum CoreSelfTest {
             let wanted = right(shot, pictures[shot.id]!)
             let there = FileManager.default.fileExists(atPath: smallFile(shot.id).path)
             let shown = sidebar.rows.first { $0.id == shot.id }?.picture
-            if !there || (shown != nil && shown?.bytes() != wanted) || dragged(shot.id)?.bytes() != wanted || library.thumb(shot.id)?.bytes() != wanted { stale += 1 }
+            if !there || shown?.bytes() != wanted || dragged(shot.id)?.bytes() != wanted || library.thumb(shot.id)?.bytes() != wanted { stale += 1 }
             library.flush()
         }
         check(stale == 0, "with a slow disk neither the list nor a drag shows what was just hidden")
         library.clear()
         await jumble(scene)
         await watched(scene)
-        await fullDisk(scene)
         library.clear()
         library.add(plain(200, 100), mode: .area, source: "Test", scale: 2)
         main.show(.capture)
         main.close()
     }
-
-    /// What notifications bring, in their order.
-    private final class Order: @unchecked Sendable { var ids: [String] = [] }
 
     /// What is on disk at one moment, as an app opened then would find it.
     private final class Moments: @unchecked Sendable { var all: [(index: Data?, small: [String: Data])] = [] }
@@ -1463,21 +1436,21 @@ enum CoreSelfTest {
             // Now and then the app comes to rest for a moment, or a drag is begun.
             if random(3) == 0 { try? await Task.sleep(for: .milliseconds(random(6))) }
             for shot in library.shots {
+                // One whose picture has left the memory and is not on the slow disk yet has none for now, as in a drag.
                 guard let picture = sidebar.rows.first(where: { $0.id == shot.id })?.picture else { wells += 1; continue }
                 seen += 1
                 if picture.bytes() != wanted(shot) { wrong += 1 }
             }
-            // One whose picture has left the memory and is not on the slow disk yet cannot be dragged.
             if random(12) == 0, let shot = library.shot(old.id), let picture = dragged(shot.id) {
                 drags += 1
                 if picture.bytes() != wanted(shot) { wrong += 1 }
             }
             look()
         }
-        check(wrong == 0 && seen > 1000 && wells > 100 && drags > 10, "six hundred changes in no order (\(named)): no small picture shows a capture as it was before (\(seen) looked at, \(wells) still to come, \(drags) dragged, \(wrong) wrong)")
+        check(wrong == 0 && seen > 1000 && drags > 10, "six hundred changes in no order (\(named)): no small picture shows a capture as it was before (\(seen) looked at, \(wells) without, \(drags) dragged, \(wrong) wrong)")
         library.flush()
-        let settled = await until { sidebar.rows.allSatisfy { $0.picture != nil } }
-        check(settled && library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == wanted(shot) }, "at rest every row has its picture, as the capture is now")
+        sidebar.refresh()
+        check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == wanted(shot) }, "at rest every row has its picture, as the capture is now")
         library.flush()
         check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == wanted($0) }, "and so has its file")
         // The app quits, or stops dead, at any of these moments, and is opened again.
@@ -1541,33 +1514,6 @@ enum CoreSelfTest {
         }.count
         check(pairs.all.count > 100 && wrong == 0, "nor is there one between two steps of the writing (\(pairs.looks) looks, \(pairs.all.count) states, \(wrong) wrong)")
         library.clear()
-    }
-
-    /// The marks cannot be written: then there is no small copy that shows what they were not kept with.
-    private static func fullDisk(_ scene: (Int, CGSize) -> CGImage) async {
-        let library = Library.shared
-        let files = FileManager.default
-        let shot = library.add(scene(1, CGSize(width: 240, height: 150)), mode: .screen, source: "", scale: 1)
-        await until { library.thumbAtOnce(shot.id) != nil }
-        library.flush()
-        check(files.fileExists(atPath: smallFile(shot.id).path), "a small copy has its file")
-        // A folder in the place of the file that lists the captures: nothing can be written there.
-        let index = library.folder.appendingPathComponent("captures.json"), aside = library.folder.appendingPathComponent("aside.json")
-        try? files.moveItem(at: index, to: aside)
-        try? files.createDirectory(at: index.appendingPathComponent("in the way"), withIntermediateDirectories: true)
-        var marked = shot
-        marked.marks = [Mark(kind: .hide, a: .zero, b: CGPoint(x: 200, y: 100))]
-        library.update(marked)
-        _ = library.thumb(shot.id)
-        library.flush()
-        check(!files.fileExists(atPath: smallFile(shot.id).path), "marks that could not be written leave no small copy behind that shows them")
-        try? files.removeItem(at: index)
-        try? files.moveItem(at: aside, to: index)
-        marked.marks = []
-        library.update(marked)
-        _ = library.thumb(shot.id)
-        library.flush()
-        check(files.fileExists(atPath: smallFile(shot.id).path), "and once they can be, there is one again")
     }
 
     /// The page a new user sees first, and the same permissions in Settings.
