@@ -115,17 +115,25 @@ struct Shot: Codable, Equatable, Identifiable {
 
 enum ShotWords {
     /// When a capture was taken, the way a list says it: "Today 14:03", "Yesterday 09:12", "3 Dec 18:40".
-    static func when(_ date: Date, now: Date = Date()) -> String {
+    static func when(_ date: Date, now: Date = Date(), with formats: Formats = Formats()) -> String {
         let calendar = Calendar.current
-        let time = DateFormatter()
-        time.dateFormat = "HH:mm"
+        let time = formats.time, day = formats.day
         if calendar.isDate(date, inSameDayAs: now) { return "Today \(time.string(from: date))" }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
             return "Yesterday \(time.string(from: date))"
         }
-        let day = DateFormatter()
-        day.dateFormat = "d MMM"
         return "\(day.string(from: date)) \(time.string(from: date))"
+    }
+
+    /// What a date is written with. Making these takes far longer than using them, so a list makes them once for
+    /// all its rows. It makes them anew each time it is written: they go by macOS's settings of that moment.
+    struct Formats {
+        let time = DateFormatter(), day = DateFormatter()
+
+        init() {
+            time.dateFormat = "HH:mm"
+            day.dateFormat = "d MMM"
+        }
     }
 
     /// The name a saved file gets, like macOS's own: "Dotsnap 2026-12-06 at 14.03.22".

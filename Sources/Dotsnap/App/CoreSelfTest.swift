@@ -96,6 +96,7 @@ enum CoreSelfTest {
         pins()
         await card()
         windowAndSettings()
+        await list()
         welcome()
         await about()
         await permission()
@@ -1233,6 +1234,366 @@ enum CoreSelfTest {
         check(icon.isTemplate && icon.size == CGSize(width: 18, height: 18), "the menu bar picture is a template the menu bar inks")
         main.close()
         check(!main.isOpen, "the window closes")
+    }
+
+    // MARK: The list
+
+    /// The words for a date, made with formatters of their own: what a list that shares two has to come to.
+    private static func whenAfresh(_ date: Date, now: Date) -> String {
+        let time = DateFormatter(), day = DateFormatter()
+        time.dateFormat = "HH:mm"
+        day.dateFormat = "d MMM"
+        if Calendar.current.isDate(date, inSameDayAs: now) { return "Today \(time.string(from: date))" }
+        if let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now), Calendar.current.isDate(date, inSameDayAs: yesterday) { return "Yesterday \(time.string(from: date))" }
+        return "\(day.string(from: date)) \(time.string(from: date))"
+    }
+
+    private static func dates() {
+        let zone = NSTimeZone.default
+        defer { NSTimeZone.default = zone }
+        let hours: [Double] = [0, 0.001, 0.5, 6, 12, 23.9, 24, 24.1, 30, 47.9, 48, 49, 24 * 9, 24 * 200, 24 * 400]
+        for name in ["America/Toronto", "Asia/Kolkata", "Pacific/Kiritimati", "UTC"] {
+            guard let other = TimeZone(identifier: name) else { continue }
+            NSTimeZone.default = other
+            let midnight = Calendar.current.startOfDay(for: Date())
+            // A minute either side of midnight, and an ordinary moment.
+            let formats = ShotWords.Formats()
+            let same = [midnight.addingTimeInterval(-60), midnight, midnight.addingTimeInterval(60), Date()].allSatisfy { now in
+                hours.allSatisfy { ShotWords.when(now.addingTimeInterval(-$0 * 3600), now: now, with: formats) == whenAfresh(now.addingTimeInterval(-$0 * 3600), now: now) }
+            }
+            check(same, "every date reads as it should in \(name), at midnight too")
+        }
+        NSTimeZone.default = zone
+        let midnight = Calendar.current.startOfDay(for: Date()), late = midnight.addingTimeInterval(-60)
+        check(ShotWords.when(late, now: late).hasPrefix("Today ") && ShotWords.when(late, now: midnight).hasPrefix("Yesterday "), "what was today is yesterday from midnight on")
+    }
+
+    /// What the small copy of a capture has to look like, worked out from nothing.
+    private static func right(_ shot: Shot, _ picture: CGImage) -> [UInt8]? {
+        Render.thumb(shot, picture: picture)?.bytes()
+    }
+
+    private static func smallFile(_ id: String) -> URL {
+        Library.shared.folder.appendingPathComponent("\(id).small.png")
+    }
+
+    /// The picture a drag of a capture shows.
+    private static func dragged(_ id: String) -> CGImage? {
+        let item = DragSource.shared.item(for: id, frame: CGRect(x: 0, y: 0, width: 62, height: 42))
+        return (item?.imageComponents?.first?.contents as? NSImage)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    /// The rows of the list and their small pictures.
+    private static func list() async {
+        dates()
+        let library = Library.shared
+        let main = MainWindow.shared
+        let sidebar = main.root.sidebar
+        library.clear()
+        main.show(.capture)
+
+        // Rows are kept for as long as their captures are.
+        let half = CGSize(width: 1600, height: 1000)
+        func scene(_ index: Int, _ size: CGSize) -> CGImage {
+            Dots.bitmap(size: size, scale: 1) { context in
+                for x in 0..<16 {
+                    for y in 0..<10 {
+                        context.setFillColor(RGB(UInt32((x * 15 + index * 40) % 256) << 16 | UInt32(y * 25) << 8 | UInt32((x * y * 7 + index * 90) % 256)).cg())
+                        context.fill(CGRect(x: CGFloat(x) * size.width / 16, y: CGFloat(y) * size.height / 10, width: size.width / 16, height: size.height / 10))
+                    }
+                }
+            }!
+        }
+        var pictures: [String: CGImage] = [:]
+        @discardableResult func take(_ index: Int, _ size: CGSize) -> Shot {
+            let picture = scene(index, size)
+            let shot = library.add(picture, mode: .window, source: "Row \(index)", scale: 2)
+            pictures[shot.id] = picture
+            return shot
+        }
+        for index in 0..<14 { take(index, half) }
+        main.root.layoutSubtreeIfNeeded()
+        check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == right(shot, pictures[shot.id]!) }, "every row has its own capture's small picture")
+        library.flush()
+        check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == right($0, pictures[$0.id]!) }, "and so has its file")
+
+        let before = sidebar.rows
+        let added = take(20, half)
+        check(sidebar.rows.count == 15 && sidebar.rows.first?.id == added.id && zip(sidebar.rows.dropFirst(), before).allSatisfy { $0 === $1 }, "a new capture adds its own row and leaves the others be")
+        library.remove(before[3].id)
+        let left = before.filter { $0 !== before[3] }
+        check(before[3].superview == nil && zip(sidebar.rows.dropFirst(), left).allSatisfy { $0 === $1 } && sidebar.rows.count == 14, "a deleted one takes away its own")
+        main.root.layoutSubtreeIfNeeded()
+        check(sidebar.rows.first?.superview?.subviews == sidebar.rows, "the rows are read out in the order they are shown")
+        check(zip(sidebar.rows, sidebar.rows.dropFirst()).allSatisfy { $0.frame.maxY + 2 == $1.frame.minY }, "and stand one under the other")
+        var follows = true
+        for (row, shot) in zip(sidebar.rows, library.shots) {
+            _ = row.accessibilityPerformPress()
+            follows = follows && library.selected == shot.id && sidebar.rows.filter(\.selected).map(\.id) == [shot.id]
+            follows = follows && row.name.stringValue == shot.title && row.accessibilityLabel() == "\(shot.title), \(Sidebar.facts(for: shot))"
+        }
+        check(follows, "each row still chooses, shows and names its own capture")
+        // A list left standing says "Yesterday" by itself the next time it is written.
+        if let row = sidebar.rows.first {
+            row.facts.stringValue = "Today 00:00"
+            sidebar.refresh()
+            check(row.facts.stringValue == Sidebar.facts(for: library.shots[0]), "and a row's words are put right whenever the list is written again")
+        }
+
+        // A Hide while the disk is slow: the old small copy is still there, and must not be seen again.
+        let rows = library.shots
+        library.flush()
+        var stale = 0
+        for (step, old) in rows.prefix(5).enumerated() {
+            library.inLine { Thread.sleep(forTimeInterval: 0.25) }
+            var shot = old
+            shot.marks = [Mark(kind: .hide, a: CGPoint(x: 100, y: 100), b: CGPoint(x: 1500, y: 900), weight: 3, style: step % 2 == 0 ? .pixelate : .blur)]
+            library.update(shot)
+            let wanted = right(shot, pictures[shot.id]!)
+            let there = FileManager.default.fileExists(atPath: smallFile(shot.id).path)
+            let shown = sidebar.rows.first { $0.id == shot.id }?.picture
+            if !there || (shown != nil && shown?.bytes() != wanted) || dragged(shot.id)?.bytes() != wanted || library.thumb(shot.id)?.bytes() != wanted { stale += 1 }
+            library.flush()
+        }
+        check(stale == 0, "with a slow disk neither the list nor a drag shows what was just hidden")
+        library.clear()
+        await jumble(scene)
+        await watched(scene)
+        await missing(scene)
+        library.clear()
+        library.add(plain(200, 100), mode: .area, source: "Test", scale: 2)
+        main.show(.capture)
+        main.close()
+    }
+
+    /// What is on disk at one moment, as an app opened then would find it.
+    private final class Moments: @unchecked Sendable { var all: [(index: Data?, small: [String: Data])] = [] }
+
+    /// Hundreds of changes in no order at all, with a disk that is slow now and then. Whatever happens first,
+    /// a small copy goes with its capture's marks: in the list, in a drag, and on disk at every moment.
+    private static func jumble(_ scene: (Int, CGSize) -> CGImage) async {
+        let library = Library.shared
+        let root = MainWindow.shared.root
+        let sidebar = root.sidebar
+        // Nothing open: the list is what is looked at.
+        root.show(.welcome)
+        var seed = UInt64.random(in: 1...9999)
+        let named = seed
+        func random(_ below: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(below))
+        }
+        var pictures: [String: CGImage] = [:], known: [String: [UInt8]] = [:], past: [String: [Shot]] = [:]
+        var taken = 0
+        func take() {
+            taken += 1
+            let picture = scene(taken, random(3) == 0 ? CGSize(width: 1600, height: 1000) : CGSize(width: 240, height: 150))
+            let shot = library.add(picture, mode: .screen, source: "", scale: 1)
+            pictures[shot.id] = picture
+        }
+        func wanted(_ shot: Shot) -> [UInt8]? {
+            // A mark's own id says which it is.
+            let key = "\(shot.id) \(shot.marks.map { "\($0.id) \($0.style)" }) \(String(describing: shot.crop))"
+            if let made = known[key] { return made }
+            let made = pictures[shot.id].flatMap { right(shot, $0) }
+            known[key] = made
+            return made
+        }
+        let folder = library.folder
+        let moments = Moments()
+        func look() {
+            library.inLine {
+                var small: [String: Data] = [:]
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".small.png") {
+                    small[String(name.dropLast(10))] = try? Data(contentsOf: folder.appendingPathComponent(name))
+                }
+                moments.all.append((try? Data(contentsOf: folder.appendingPathComponent("captures.json")), small))
+            }
+        }
+        for _ in 0..<8 { take() }
+        var wrong = 0, seen = 0, wells = 0, drags = 0
+        for _ in 0..<600 {
+            if random(4) == 0 {
+                let pause = Double(random(12)) / 1000
+                library.inLine { Thread.sleep(forTimeInterval: pause) }
+            }
+            let old = library.shots[random(library.shots.count)]
+            var shot = old
+            let side = CGFloat(old.width)
+            switch random(10) {
+            case 0...3:
+                let at = CGPoint(x: Double(random(old.width / 2)), y: Double(random(old.height / 2)))
+                shot.marks.append(Mark(kind: .hide, a: at, b: CGPoint(x: at.x + side / 3, y: at.y + side / 4), style: random(2) == 0 ? .pixelate : .blur))
+            case 4: shot.crop = random(2) == 0 ? nil : CGRect(x: 0, y: 0, width: old.width / (1 + random(3)), height: old.height / 2)
+            case 5, 6: if let last = past[old.id]?.popLast() { shot = last }
+            case 7: if random(3) == 0, library.shots.count > 4 { library.remove(old.id); take() }
+            default: break
+            }
+            if shot != old, library.shot(old.id) != nil {
+                if random(3) != 0 { past[old.id, default: []].append(old) }
+                library.update(shot)
+            }
+            look()
+            // Now and then the app comes to rest for a moment, or a drag is begun.
+            if random(3) == 0 { try? await Task.sleep(for: .milliseconds(random(6))) }
+            for shot in library.shots {
+                // One whose picture has left the memory and is not on the slow disk yet has none for now, as in a drag.
+                guard let picture = sidebar.rows.first(where: { $0.id == shot.id })?.picture else { wells += 1; continue }
+                seen += 1
+                if picture.bytes() != wanted(shot) { wrong += 1 }
+            }
+            if random(12) == 0, let shot = library.shot(old.id), let picture = dragged(shot.id) {
+                drags += 1
+                if picture.bytes() != wanted(shot) { wrong += 1 }
+            }
+            look()
+        }
+        check(wrong == 0 && seen > 500 && drags > 0, "six hundred changes in no order (\(named)): no small picture shows a capture as it was before (\(seen) looked at, \(wells) without, \(drags) dragged, \(wrong) wrong)")
+        library.flush()
+        sidebar.refresh()
+        await until { sidebar.rows.allSatisfy { $0.picture != nil } }
+        check(library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == wanted(shot) }, "at rest every row has its picture, as the capture is now")
+        library.flush()
+        check(library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == wanted($0) }, "and so has its file")
+        // The app quits, or stops dead, at any of these moments, and is opened again.
+        var files = 0, misfits = 0
+        var checked: Set<Data> = []
+        for moment in moments.all {
+            guard let index = moment.index, let shots = try? JSONDecoder().decode([Shot].self, from: index) else { misfits += 1; continue }
+            for (id, data) in moment.small {
+                files += 1
+                guard let shot = shots.first(where: { $0.id == id }), let pixels = wanted(shot) else { misfits += 1; continue }
+                // The same file with the same marks was looked at before.
+                guard checked.insert(data + Data((shot.marks.map(\.id).joined() + String(describing: shot.crop) + id).utf8)).inserted else { continue }
+                let picture = CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+                if picture?.bytes() != pixels { misfits += 1 }
+            }
+        }
+        check(files > 1000 && misfits == 0, "opened again after stopping at any of \(moments.all.count) moments, the app finds no small file that does not go with the marks (\(files) looked at, \(misfits) wrong)")
+        library.clear()
+    }
+
+    /// The small file and the marks it was found with, one entry for each pair ever seen.
+    private final class Pairs: @unchecked Sendable {
+        var all: Set<[Data]> = []
+        var looks = 0
+        var done = false, over = false
+    }
+
+    /// The disk watched without a pause while marks are drawn, to see what is there between two steps.
+    private static func watched(_ scene: (Int, CGSize) -> CGImage) async {
+        let library = Library.shared
+        let picture = scene(3, CGSize(width: 240, height: 150))
+        var shot = library.add(picture, mode: .screen, source: "", scale: 1)
+        library.flush()
+        let index = library.folder.appendingPathComponent("captures.json"), small = smallFile(shot.id)
+        let pairs = Pairs(), lock = NSLock()
+        Thread.detachNewThread {
+            while !lock.withLock({ pairs.done }) {
+                autoreleasepool {
+                    // Marks that are the same before and after are those the file in between was there with.
+                    guard let marks = try? Data(contentsOf: index), let file = try? Data(contentsOf: small), marks == (try? Data(contentsOf: index)) else { return }
+                    lock.withLock {
+                        pairs.looks += 1
+                        pairs.all.insert([marks, file])
+                    }
+                }
+            }
+            lock.withLock { pairs.over = true }
+        }
+        var wanted: [[String]: [UInt8]] = [[]: right(shot, picture) ?? []]
+        // Three hundred changes, and more for as long as a busy Mac leaves the watching thread behind.
+        for step in 1...5000 where step <= 300 || lock.withLock({ pairs.all.count }) <= 100 {
+            shot.marks = [Mark(kind: .hide, a: CGPoint(x: step % 200, y: step % 100), b: CGPoint(x: step % 200 + 30, y: step % 100 + 40))]
+            wanted[shot.marks.map(\.id)] = right(shot, picture)
+            library.update(shot)
+            _ = library.thumb(shot.id)
+            library.flush()
+        }
+        lock.withLock { pairs.done = true }
+        await until { lock.withLock { pairs.over } }
+        let wrong = pairs.all.filter { pair in
+            guard let marks = (try? JSONDecoder().decode([Shot].self, from: pair[0]))?.first?.marks.map(\.id) else { return true }
+            let seen = CGImageSourceCreateWithData(pair[1] as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            return seen == nil || seen?.bytes() != wanted[marks]
+        }.count
+        check(pairs.all.count > 100 && wrong == 0, "nor is there one between two steps of the writing (\(pairs.looks) looks, \(pairs.all.count) states, \(wrong) wrong)")
+        library.clear()
+    }
+
+    /// What notifications bring, in their order.
+    private final class Order: @unchecked Sendable { var ids: [String] = [] }
+
+    /// The app opened on captures that have no small copies: they are made in the background, and changes come
+    /// in between.
+    private static func missing(_ scene: (Int, CGSize) -> CGImage) async {
+        let library = Library.shared
+        let sidebar = MainWindow.shared.root.sidebar
+        let picture = scene(5, CGSize(width: 1600, height: 1000))
+        let png = PictureFile.data(picture, format: .png, scale: 1)!
+        /// Lays out what an earlier run left, without small files, and has it read as at a launch.
+        func open(_ count: Int) -> [Shot] {
+            library.clear()
+            library.flush()
+            let shots = (0..<count).map { index in
+                Shot(mode: .screen, source: "", width: picture.width, height: picture.height, marks: [Mark(kind: .line, a: CGPoint(x: 0, y: index * 30), b: CGPoint(x: 1600, y: 500), weight: 40)])
+            }
+            for shot in shots { try? png.write(to: library.folder.appendingPathComponent("\(shot.id).png")) }
+            try? JSONEncoder().encode(shots).write(to: library.folder.appendingPathComponent("captures.json"))
+            library.load()
+            return shots
+        }
+        func rowsRight() -> Bool {
+            library.shots.allSatisfy { shot in sidebar.rows.first { $0.id == shot.id }?.picture?.bytes() == right(shot, picture) }
+        }
+
+        let order = Order()
+        let watch = NotificationCenter.default.addObserver(forName: Library.thumbMade, object: nil, queue: nil) { note in
+            if let id = note.object as? String { order.ids.append(id) }
+        }
+        let shots = open(30)
+        MainWindow.shared.root.layoutSubtreeIfNeeded()
+        check(sidebar.rows.map(\.id) == shots.map(\.id) && sidebar.rows.contains { $0.picture == nil } && order.ids.isEmpty, "a list without small pictures is there at once: a row shows its plain well until its own is made")
+        if let scroll = sidebar.rows.first?.enclosingScrollView {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: 12 * (Sidebar.rowHeight + 2)))
+            let seen = Set(sidebar.rows.filter { $0.frame.intersects(scroll.documentVisibleRect) && $0.picture == nil }.map(\.id))
+            await until { sidebar.rows.allSatisfy { $0.picture != nil } }
+            // One was begun before the list was moved.
+            check(!seen.isEmpty && seen.count < 20 && Set(order.ids.prefix(seen.count + 1)).isSuperset(of: seen), "the rows in view get theirs first, wherever the list stands")
+            scroll.contentView.scroll(to: .zero)
+        }
+        NotificationCenter.default.removeObserver(watch)
+        library.flush()
+        check(rowsRight() && library.shots.allSatisfy { PictureFile.read(smallFile($0.id))?.bytes() == right($0, picture) }, "and all are the same, pixel for pixel, as those made on the spot, in the list and in their files")
+
+        // Hides, undos and deletes at any moment while they are being made.
+        var wrong = 0, seen = 0, dropped = 0, left = 0
+        for round in 0..<25 {
+            let shots = open(5)
+            for step in 0..<12 {
+                let old = shots[(step * 7 + round) % 5]
+                if step == 9 { library.remove(old.id) }
+                guard var shot = library.shot(old.id) else { continue }
+                // Every third change goes back to what the capture was when its copy was begun.
+                shot.marks = step % 3 == 2 ? old.marks : [Mark(kind: .hide, a: CGPoint(x: step * 90, y: 100), b: CGPoint(x: 1500, y: 900))]
+                if sidebar.rows.first(where: { $0.id == old.id })?.picture == nil { dropped += 1 }
+                library.update(shot)
+                for shot in library.shots {
+                    guard let shown = sidebar.rows.first(where: { $0.id == shot.id })?.picture else { continue }
+                    seen += 1
+                    if shown.bytes() != right(shot, picture) { wrong += 1 }
+                }
+                try? await Task.sleep(for: .milliseconds((step * 5 + round * 3) % 14))
+            }
+            await until { sidebar.rows.allSatisfy { $0.picture != nil } }
+            library.flush()
+            if !rowsRight() || !library.shots.allSatisfy({ PictureFile.read(smallFile($0.id))?.bytes() == right($0, picture) }) { wrong += 1 }
+            let small = ((try? FileManager.default.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".small.png") }
+            left += small.count - library.shots.count
+        }
+        check(wrong == 0 && seen > 100 && dropped > 10, "a capture changed while its small picture is being made never gets the old one (\(seen) looked at, \(dropped) changed before theirs was there, \(wrong) wrong)")
+        check(left == 0, "and a deleted one leaves none behind")
+        library.clear()
     }
 
     /// The page a new user sees first, and the same permissions in Settings.
