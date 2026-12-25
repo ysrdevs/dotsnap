@@ -91,6 +91,7 @@ enum CoreSelfTest {
         marks()
         files()
         editorModel()
+        historyFile()
         canvas()
         await closer()
         pins()
@@ -636,6 +637,119 @@ enum CoreSelfTest {
         editor.undo()
         check(!editor.shot.marks.isEmpty, "and that can be undone too")
         Library.shared.remove(shot.id)
+    }
+
+    /// The list of captures is packed by the writer, from a copy: what is on disk is always the list as it was
+    /// after one of the changes, never a mixture, never an earlier one again, and after a flush the last.
+    private static func historyFile() {
+        let library = Library.shared, limit = Preferences.shared.historyLimit
+        let index = library.folder.appendingPathComponent("captures.json")
+        func onDisk() -> [Shot]? { (try? Data(contentsOf: index)).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) } }
+        func hasPicture(_ shot: Shot) -> Bool { FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(shot.id).png").path) }
+        library.clear()
+        Preferences.shared.historyLimit = 100
+        defer {
+            library.clear()
+            Preferences.shared.historyLimit = limit
+        }
+
+        // A full history with many marks of every kind.
+        let small = plain(40, 30)
+        for index in 0..<100 {
+            var shot = library.add(small, mode: CaptureMode.allCases[index % 3], source: "Tëst “\(index)” 📌", scale: index % 2 == 0 ? 2 : 1)
+            shot.marks = (0..<30).map { at in
+                Mark(kind: Mark.Kind.allCases[at % 7], a: CGPoint(x: Double(at) / 3, y: -4), b: CGPoint(x: 30, y: 0.1 * Double(at)), ink: Ink.allCases[at % 8], weight: 1 + at % 3, text: "line\n\"\(at)\" ✓", number: at, style: at % 2 == 0 ? .pixelate : .blur)
+            }
+            if index % 4 == 0 { shot.crop = CGRect(x: 1, y: 2, width: 20.5, height: 10) }
+            library.update(shot)
+        }
+        library.flush()
+        check(onDisk() == library.shots && library.shots.count == 100, "a full history with thirty marks on each capture is on disk after a flush, every mark of it")
+        let packed = (try? JSONEncoder().encode(library.shots)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? NSArray
+        let kept = (try? Data(contentsOf: index)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? NSArray
+        check(packed != nil && packed == kept, "and the file says just what the list says")
+
+        // Changes one after another, faster than they can be written, with the file looked at all the while.
+        var states = [library.shots], seen = [0], whole = true
+        func look() {
+            guard let read = onDisk(), let at = states.lastIndex(of: read) else { whole = false; return }
+            seen.append(at)
+        }
+        for step in 0..<60 {
+            if step % 20 == 19 {
+                library.remove(library.shots[50].id)
+                states.append(library.shots)
+                library.add(small, mode: .area, source: "Test", scale: 2)
+            } else {
+                var shot = library.shots[(step * 37) % library.shots.count]
+                shot.marks[0].a.x += 1
+                shot.marks.append(shot.marks[0])
+                library.update(shot)
+            }
+            states.append(library.shots)
+            if step % 6 == 5 { look() }
+        }
+        library.flush()
+        check(onDisk() == library.shots, "after many changes in a row a flush leaves the last of them on disk")
+        look()
+        check(whole && seen == seen.sorted() && seen.last == states.count - 1, "until then the file is always the list after one of the changes, and never goes back")
+
+        // A key held down: what is not yet written does not pile up, so quitting stays quick.
+        func time(_ work: () -> Void) -> Double {
+            let start = CFAbsoluteTimeGetCurrent()
+            work()
+            return (CFAbsoluteTimeGetCurrent() - start) * 1000
+        }
+        var held = library.shots[50]
+        let one = (0..<5).map { _ in time { _ = try? JSONEncoder().encode(library.shots) } }.max() ?? 0
+        for _ in 0..<80 {
+            held.marks[0].a.x += 1
+            library.update(held)
+        }
+        let quitting = time { library.flush() }
+        print(String(format: "     the list is packed in %.1f ms; after 80 changes in a row, quitting waits %.1f ms", one, quitting))
+        check(quitting < one * 25 && onDisk() == library.shots, "after 80 changes in a row the app does not have to pack them all before it can quit")
+
+        // Captures large enough that the picture takes a while to be written, one of them between two changes.
+        let large = plain(4000, 3000, stripes: true), end = Date().addingTimeInterval(20)
+        library.remove(library.shots[50].id)
+        let first = library.add(large, mode: .area, source: "Test", scale: 2)
+        while Date() < end, (try? Data(contentsOf: index))?.range(of: Data(first.id.utf8)) == nil { usleep(500) }
+        check(hasPicture(first), "a new capture is in the file only once its picture is there")
+        library.remove(first.id)
+        held = library.shots[60]
+        held.crop = nil
+        held.marks = []
+        library.update(held)
+        _ = library.thumb(held.id)
+        library.flush()
+        held.crop = CGRect(x: 3, y: 3, width: 9, height: 9)
+        library.update(held)
+        let between = library.add(large, mode: .area, source: "Test", scale: 2)
+        held.marks = [Mark(kind: .hide, a: .zero, b: CGPoint(x: 30, y: 30))]
+        library.update(held)
+        while Date() < end, !hasPicture(between) { usleep(500) }
+        check(onDisk()?.first { $0.id == held.id }?.crop == held.crop, "a change made just before a new capture does not wait for its picture")
+        library.flush()
+        check(onDisk() == library.shots, "nor does the one after it get lost")
+
+        // The list's small copy after a change, while the file of the one from before is still there.
+        _ = library.thumb(held.id)
+        library.flush()
+        let next = library.add(large, mode: .area, source: "Test", scale: 2)
+        held.crop = CGRect(x: 0, y: 0, width: 10, height: 30)
+        library.update(held)
+        let waiting = FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(held.id).small.png").path)
+        check(waiting && library.thumb(held.id).map { $0.height == $0.width * 3 } == true, "a small copy made before a change is not shown after it, though the writer has yet to take its file away")
+        library.remove(next.id)
+        library.flush()
+
+        // Quitting right after a change.
+        library.remove(library.shots[0].id)
+        let last = library.shots
+        library.flush()
+        library.load()
+        check(library.shots == last && last.count == 98, "the next start has the list as it was when the app quit")
     }
 
     private static func canvas() {
