@@ -88,6 +88,7 @@ enum CoreSelfTest {
         madeUpScreen()
         await captures()
         history()
+        await handingOut()
         marks()
         files()
         editorModel()
@@ -236,7 +237,8 @@ enum CoreSelfTest {
         check(whole?.mode == .screen && whole?.width == 2880 && whole?.height == 1800 && whole?.scale == 2, "the whole screen is captured at its own pixels")
         check(whole?.source == "Studio Display" && whole?.title == "Whole screen", "and named for what it is")
         check(library.shots.count == 1 && library.selected == whole?.id, "it is first in the history and chosen")
-        check(announced.count == 1 && source.grabs == 1, "one picture was taken for it")
+        check(await until { announced.count == 1 } && source.grabs == 1, "one picture was taken for it")
+        Capturer.settle()
         check(clipboardSize() == CGSize(width: 2880, height: 1800), "it is on the clipboard as it was taken")
         check(Clipboard.board.data(forType: .tiff) != nil, "as TIFF too, for the apps that want that")
         check(CardController.shared.isShowing, "and shown in the corner")
@@ -339,17 +341,20 @@ enum CoreSelfTest {
         // After a capture: save it too, and neither.
         Preferences.shared.savesAfterCapture = true
         let saved = await Capturer.run(.screen)
+        Capturer.settle()
         let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
         check(saved != nil && files.count == 1 && files[0].hasPrefix("Dotsnap ") && files[0].hasSuffix(".png"), "with saving on, a capture is written into the folder under a dated name")
         Preferences.shared.savesAfterCapture = false
         Preferences.shared.copiesAfterCapture = false
         Clipboard.board.clearContents()
         _ = await Capturer.run(.screen)
+        Capturer.settle()
         check(Clipboard.board.data(forType: .png) == nil, "with copying off, the clipboard is left alone")
         Preferences.shared.copiesAfterCapture = true
         Preferences.shared.showsCard = false
         CardController.shared.dismiss()
         _ = await Capturer.run(.screen)
+        await until { announced.count == library.shots.count }
         check(!CardController.shared.isShowing, "with the corner off, nothing shows up there")
         Preferences.shared.showsCard = true
         Capturer.taken = wired
@@ -410,6 +415,236 @@ enum CoreSelfTest {
         check(library.shots.isEmpty && library.selected == nil && left.isEmpty, "clearing the history leaves nothing behind")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: Preferences.shared.saveFolder.path)) ?? []
         check(files.count == 1, "but a file that was saved stays where it is")
+    }
+
+    // MARK: From a capture to the clipboard and the files
+
+    private static func handingOut() async {
+        let library = Library.shared, preferences = Preferences.shared, board = Clipboard.board
+        let files = FileManager.default
+        guard let made = Screens.source as? MadeUpScreen else { return }
+        let source = HandedScreen()
+        Screens.source = source
+        CardController.shared.dismiss()
+        let normally = library.writeFile
+        defer {
+            Screens.source = made
+            library.writeFile = normally
+            preferences.savesAfterCapture = false
+            preferences.format = .png
+        }
+        func file(_ shot: Shot?) -> URL { library.folder.appendingPathComponent("\(shot?.id ?? "none").png") }
+        func saved() -> [URL] { ((try? files.contentsOfDirectory(at: preferences.saveFolder, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") } }
+        func emptySaved() { saved().forEach { try? files.removeItem(at: $0) } }
+        func packed(_ picture: CGImage) -> Data? { PictureFile.data(picture, format: .png, scale: 2) }
+        /// Holds up everything that is packed or saved until it is let go.
+        func hold() -> () -> Void {
+            let gate = DispatchSemaphore(value: 0)
+            library.inBackground { gate.wait() }
+            Exporter.saver.async { gate.wait() }
+            return { gate.signal(); gate.signal() }
+        }
+        func capture(_ picture: CGImage) async -> Shot? {
+            source.picture = picture
+            return await Capturer.run(.screen)
+        }
+        let kept = saved()
+        let elsewhere = App.home.appendingPathComponent("Put aside", isDirectory: true)
+        try? files.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        for one in kept { try? files.moveItem(at: one, to: elsewhere.appendingPathComponent(one.lastPathComponent)) }
+
+        // The same bytes as ever, in all three places.
+        preferences.savesAfterCapture = true
+        let first = HandedScreen.picture(1)
+        board.clearContents()
+        var release = hold()
+        let shot = await capture(first)
+        check(shot != nil && board.data(forType: .png) == nil && !files.fileExists(atPath: file(shot).path) && saved().isEmpty, "a capture is taken before its picture is packed: nothing waits for that")
+        check(shot.flatMap { library.picture($0.id) } === first, "and it can be looked at meanwhile")
+        release()
+        Capturer.settle()
+        let rep = NSBitmapImageRep(cgImage: first)
+        rep.size = CGSize(width: first.width / 2, height: first.height / 2)
+        check(board.pasteboardItems?.count == 1 && board.pasteboardItems?.first?.types == [.png, .tiff], "then the clipboard has it as PNG and TIFF, in that order")
+        check(board.data(forType: .png) == packed(first) && board.data(forType: .tiff) == rep.tiffRepresentation, "each with the bytes copying a picture by hand would give")
+        check((try? Data(contentsOf: file(shot))) == packed(first), "the history's file has the same bytes as the clipboard")
+        check(shot.map { Render.image($0, picture: first) }?.flatMap(packed) == (try? Data(contentsOf: saved().first ?? file(nil))) && !Render.isDrawn(first), "and the saved file those of the capture drawn and saved by hand")
+        emptySaved()
+        let shadowed = Trim.shadowed(first, scale: 2) ?? first
+        let window = await capture(shadowed)
+        Capturer.settle()
+        let drawn = window.flatMap { Render.image($0, picture: shadowed) }.flatMap(packed)
+        check(Render.isDrawn(shadowed) && drawn != nil && drawn == packed(shadowed) && drawn == (try? Data(contentsOf: saved().first ?? file(nil))) && drawn == (try? Data(contentsOf: file(window))), "a picture that is already as it would be drawn is saved with the very bytes of the history's file")
+        emptySaved()
+        preferences.format = .jpeg
+        let photo = await capture(first)
+        Capturer.settle()
+        check(saved().first?.pathExtension == "jpg" && photo.flatMap { Render.image($0, picture: first) }.flatMap { PictureFile.data($0, format: .jpeg, scale: 2) } == (try? Data(contentsOf: saved().first ?? file(nil))), "a capture is saved by itself as JPEG when that is chosen")
+        preferences.format = .png
+        emptySaved()
+
+        // Whose turn it is on the clipboard.
+        release = hold()
+        _ = await capture(HandedScreen.picture(2))
+        board.clearContents()
+        board.setString("theirs", forType: .string)
+        release()
+        Capturer.settle()
+        check(board.string(forType: .string) == "theirs" && board.data(forType: .png) == nil, "what is copied after a capture was taken is not replaced by it")
+        release = hold()
+        let older = HandedScreen.picture(3), newer = HandedScreen.picture(4)
+        _ = await capture(older)
+        _ = await capture(newer)
+        release()
+        Capturer.settle()
+        check(board.data(forType: .png) == packed(newer), "of two captures in quick succession the newer one ends up on the clipboard")
+        release = hold()
+        _ = await capture(older)
+        board.clearContents()
+        board.setString("between", forType: .string)
+        _ = await capture(newer)
+        release()
+        Capturer.settle()
+        check(board.data(forType: .png) == packed(newer), "also when something was copied between them")
+        emptySaved()
+
+        // Hidden before it was packed: then the picture without the hidden part goes nowhere but the history.
+        for cropped in [false, true] {
+            board.clearContents()
+            release = hold()
+            guard var marked = await capture(first) else { check(false, "a capture can be taken"); return }
+            if cropped {
+                marked.crop = CGRect(x: 20, y: 20, width: 100, height: 60)
+            } else {
+                marked.marks = [Mark(kind: .hide, a: CGPoint(x: 40, y: 40), b: CGPoint(x: 200, y: 140))]
+            }
+            library.update(marked)
+            release()
+            Capturer.settle()
+            let wanted = Render.image(marked, picture: first).flatMap(packed)
+            check(wanted != nil && wanted != packed(first) && board.data(forType: .png) == wanted, "a capture \(cropped ? "cropped" : "with a part hidden") before it was packed is copied the way it is now")
+            let tiff = board.data(forType: .tiff).flatMap(NSBitmapImageRep.init(data:))?.cgImage?.bytes()
+            check(tiff != nil && tiff == Render.image(marked, picture: first)?.bytes(), "in both kinds")
+            check(saved().count == 1 && (try? Data(contentsOf: saved()[0])) == wanted, "and saved the same way")
+            check(library.thumb(marked.id)?.bytes() == Render.thumb(marked, picture: first)?.bytes(), "and its small copy shows it so")
+            emptySaved()
+        }
+        let packing = Packing(Shot(mode: .screen, width: first.width, height: first.height), picture: first, savedAs: .png)
+        _ = packing.untouched()
+        var hidden = packing.shot
+        hidden.marks = [Mark(kind: .hide, a: .zero, b: CGPoint(x: 100, y: 100))]
+        check(packing.copied(hidden).map { $0.png != packed(first) } == true && packing.saved(hidden, as: .png) != packed(first), "bytes that are there already are not handed out for a capture with a part hidden")
+
+        // Deleted before it was packed.
+        release = hold()
+        let brief = await capture(older)
+        if let brief { library.remove(brief.id) }
+        release()
+        Capturer.settle()
+        check(!files.fileExists(atPath: file(brief).path) && library.waiting == 0, "a capture deleted before it was packed leaves no file in the history")
+        check(board.data(forType: .png) == packed(older) && saved().count == 1, "but it was taken: it is copied and saved like any other")
+        if let brief {
+            var told = false
+            library.makeThumb(Packing(brief, picture: older)) { told = true }
+            await until { told }
+            library.flush()
+            check(told && library.thumb(brief.id) == nil && !files.fileExists(atPath: library.folder.appendingPathComponent("\(brief.id).small.png").path), "and no small copy of it is kept")
+        }
+        emptySaved()
+
+        // Saved by itself and by hand at the same moment: every name is used once.
+        let moment = Date()
+        let twice = library.add(newer, mode: .area, source: "Test", scale: 2, date: moment)
+        var went = 0
+        for _ in 0..<8 {
+            Exporter.save(Packing(twice, picture: newer), as: .png, to: preferences.saveFolder) { if case .success = $0 { went += 1 } }
+            if case .success = Exporter.save(twice.id) { went += 1 }
+        }
+        Capturer.settle()
+        check(went == 16 && saved().count == 16 && saved().allSatisfy { PictureFile.read($0)?.width == newer.width }, "captures saved at the same moment never take each other's name")
+        emptySaved()
+
+        let folder = preferences.saveFolder, data = packed(newer)
+        DispatchQueue.concurrentPerform(iterations: 20) { _ in _ = Exporter.write(twice, .png, to: folder) { data } }
+        check(saved().count == 20, "not even when twenty are written at once")
+        emptySaved()
+
+        // A save that goes wrong is said so, later.
+        try? files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: preferences.saveFolder.path)
+        let refused = await capture(older)
+        Capturer.settle()
+        check(refused != nil && Capturer.lastError?.hasPrefix("The file could not be written") == true, "a capture that cannot be saved says why")
+        try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: preferences.saveFolder.path)
+        _ = await capture(older)
+        Capturer.settle()
+        check(Capturer.lastError == nil && saved().count == 1, "and the next one that can be says nothing")
+        emptySaved()
+
+        // A disk that is slow, and one that is full: no capture is lost.
+        preferences.savesAfterCapture = false
+        library.writeFile = { data, file in
+            usleep(30_000)
+            try normally(data, file)
+        }
+        func burst(_ count: Int) async -> [(Shot, CGImage)] {
+            var taken: [(Shot, CGImage)] = []
+            for number in 0..<count {
+                let picture = HandedScreen.picture(100 + number)
+                if let shot = await capture(picture) { taken.append((shot, picture)) }
+            }
+            return taken
+        }
+        func allThere(_ taken: [(Shot, CGImage)]) -> Bool {
+            taken.allSatisfy { shot, picture in library.picture(shot.id)?.bytes() == picture.bytes() }
+        }
+        let slow = await burst(12)
+        check(slow.count == 12 && allThere(slow), "with a slow disk every one of twelve quick captures can be opened at once")
+        Capturer.settle()
+        check(library.waiting == 0 && slow.allSatisfy { (try? Data(contentsOf: file($0.0))) == packed($0.1) }, "and is a file in the end, and held no longer")
+        library.writeFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        let full = await burst(7)
+        Capturer.settle()
+        check(library.waiting == 7 && full.allSatisfy { !files.fileExists(atPath: file($0.0).path) } && allThere(full), "with a full disk every capture is held on to and can be opened")
+        library.remove(full[0].0.id)
+        check(library.waiting == 6, "but for one that is deleted")
+        library.writeFile = normally
+        let next = await burst(1)
+        Capturer.settle()
+        check(library.waiting == 0 && (full.dropFirst() + next).allSatisfy { (try? Data(contentsOf: file($0.0))) == packed($0.1) }, "once there is room again the next capture has them all written")
+        check(!files.fileExists(atPath: file(full[0].0).path), "and the deleted one stays gone")
+
+        // Quitting right after a capture, with one that could not be written before.
+        library.writeFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        let stuck = await burst(1)
+        Capturer.settle()
+        library.writeFile = normally
+        preferences.savesAfterCapture = true
+        let final = await capture(newer)
+        AppDelegate.shared?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        check(board.data(forType: .png) == packed(newer) && (try? Data(contentsOf: file(final))) == packed(newer) && saved().count == 1, "an app that quits right after a capture leaves it on the clipboard, in the history and in the folder")
+        check((try? Data(contentsOf: file(stuck[0].0))) == packed(stuck[0].1), "and writes what it could not write before")
+        let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) }
+        check(index == library.shots, "and the list of them")
+        emptySaved()
+
+        // Whoever shows the captures is told once of each.
+        var told = 0
+        let watcher = NotificationCenter.default.addObserver(forName: Library.changed, object: nil, queue: nil) { _ in told += 1 }
+        library.add(older, mode: .area, source: "Test", scale: 2)
+        check(told == 1, "a new capture is announced once")
+        preferences.historyLimit = 20
+        for _ in 0..<21 { library.add(plain(40, 30), mode: .area, source: "Test", scale: 2) }
+        told = 0
+        library.selected = library.shots.last?.id
+        library.add(plain(40, 30), mode: .area, source: "Test", scale: 2)
+        check(told == 2 && library.selected == library.shots.first?.id, "also when it takes the place of the one that was chosen")
+        NotificationCenter.default.removeObserver(watcher)
+        preferences.historyLimit = 50
+        library.clear()
+        Capturer.settle()
+        check(library.waiting == 0 && ((try? files.contentsOfDirectory(atPath: library.folder.path)) ?? []).filter { $0.hasSuffix(".png") }.isEmpty, "and clearing the history right after leaves nothing in it")
+        for one in kept { try? files.moveItem(at: elsewhere.appendingPathComponent(one.lastPathComponent), to: one) }
+        CardController.shared.dismiss()
     }
 
     // MARK: Drawing
@@ -1125,6 +1360,8 @@ enum CoreSelfTest {
         MainWindow.shared.close()
         await until { !MainWindow.shared.isOpen }
         let shot = await Capturer.run(.screen)
+        await until { corner.isShowing }
+        Capturer.settle()
         guard let shot, let view = corner.view else { check(false, "a capture taken with the window closed shows in the corner"); return }
         check(view.id == shot.id && corner.windowNumber != nil, "a capture taken with the window closed shows in the corner")
         check(view.frame.width <= CornerCard.longest + CornerCard.padding * 2 && view.frame.height <= CornerCard.tallest + CornerCard.padding * 2, "small enough to be out of the way")
@@ -1149,10 +1386,11 @@ enum CoreSelfTest {
         PinController.shared.closeAll()
 
         let next = await Capturer.run(.screen)
-        check(corner.view?.id == next?.id, "the next capture takes the card's place")
+        check(await until { corner.view?.id == next?.id }, "the next capture takes the card's place")
         corner.view?.onOpen()
         check(!corner.isShowing && MainWindow.shared.isOpen && library.selected == next?.id && MainWindow.shared.root.pane == .capture, "a click on it opens the capture to draw on")
         _ = await Capturer.run(.screen)
+        Capturer.settle()
         check(!corner.isShowing, "with the window open the capture is already in view, so no card")
         corner.show(shot)
         corner.view?.close.action?()
@@ -1334,6 +1572,7 @@ enum CoreSelfTest {
         check(MainWindow.shared.root.pane == .capture, "once allowed, the window goes back to the captures")
         let after = await Capturer.run(.screen)
         check(after != nil, "and captures work again")
+        await until { CardController.shared.isShowing }
         CardController.shared.dismiss()
         MainWindow.shared.close()
     }
@@ -1446,6 +1685,31 @@ enum CoreSelfTest {
         check(NSApp.windows.filter(\.isVisible).allSatisfy { $0.frame.origin.x < -10_000 }, "no window is on a screen")
         check((Screens.source as? MadeUpScreen) != nil, "every picture came from the made-up screen")
         check(StatusItemController.shared.item == nil, "nothing was put in the menu bar")
+    }
+}
+
+/// A screen that hands over whatever picture it is given, the way macOS does: in the display's own colours.
+@MainActor
+private final class HandedScreen: ScreenSource {
+    var picture = HandedScreen.picture(0)
+
+    func screens() -> [ScreenInfo] { [ScreenInfo(id: 1, name: "Test", frame: CGRect(x: 0, y: 0, width: 240, height: 160), scale: 2)] }
+    func windows() -> [WindowInfo] { [] }
+    func pointer() -> CGPoint { .zero }
+    func grab(_ screen: ScreenInfo) async throws -> CGImage { picture }
+    func grab(_ window: WindowInfo) async throws -> CGImage { throw CaptureError.windowGone }
+
+    /// A picture of colours that change from pixel to pixel, different for every number.
+    static func picture(_ number: Int, width: Int = 480, height: Int = 320) -> CGImage {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        for at in 0..<(width * height) {
+            bytes[at * 4] = UInt8(truncatingIfNeeded: at &* 7 &+ number &* 31)
+            bytes[at * 4 + 1] = UInt8(truncatingIfNeeded: at / width &* 3 &+ number &* 17)
+            bytes[at * 4 + 2] = UInt8(truncatingIfNeeded: (at ^ number) &* 13)
+            bytes[at * 4 + 3] = 255
+        }
+        return context.makeImage()!
     }
 }
 

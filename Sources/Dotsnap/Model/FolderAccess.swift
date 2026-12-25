@@ -21,12 +21,12 @@ enum FolderAccess {
     /// the folder captures are saved in is made out to be the Desktop.
     private static let pretended = State(rawValue: App.environment["DOTSNAP_FILES"] ?? "") ?? .unasked
 
-    private static let guardedFolders: [(name: String, directory: FileManager.SearchPathDirectory)] = [
+    nonisolated private static let guardedFolders: [(name: String, directory: FileManager.SearchPathDirectory)] = [
         ("Desktop", .desktopDirectory), ("Documents", .documentDirectory), ("Downloads", .downloadsDirectory),
     ]
 
     /// The guarded folder a place is, or is inside: its name and where it is.
-    static func guarded(_ folder: URL) -> (name: String, root: URL)? {
+    nonisolated static func guarded(_ folder: URL) -> (name: String, root: URL)? {
         let path = folder.standardizedFileURL.path
         for entry in guardedFolders {
             guard let root = FileManager.default.urls(for: entry.directory, in: .userDomainMask).first?.standardizedFileURL else { continue }

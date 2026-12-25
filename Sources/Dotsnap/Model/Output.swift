@@ -11,13 +11,54 @@ enum Clipboard {
     @discardableResult
     static func copy(_ image: CGImage, scale: Double) -> Bool {
         guard let png = PictureFile.data(image, format: .png, scale: scale) else { return false }
+        return write(png, PictureFile.tiff(image, scale: scale))
+    }
+
+    private static func write(_ png: Data, _ tiff: Data?) -> Bool {
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
-        let rep = NSBitmapImageRep(cgImage: image)
-        rep.size = CGSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
-        if let tiff = rep.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        if let tiff { item.setData(tiff, forType: .tiff) }
         board.clearContents()
         return board.writeObjects([item])
+    }
+
+    /// A new capture's claim to the clipboard, made when it is taken. Its picture gets there a moment later,
+    /// once it is packed.
+    struct Turn {
+        fileprivate let number: Int
+        /// How often the clipboard had changed by then.
+        fileprivate let changes: Int
+    }
+
+    private static var turns = 0
+    /// The last capture that was put there, and how often the clipboard had changed after it.
+    private static var last = (number: 0, changes: -1)
+
+    static func turn() -> Turn {
+        turns += 1
+        return Turn(number: turns, changes: board.changeCount)
+    }
+
+    /// Packs a new capture and hands it to the clipboard. Not for the main thread.
+    nonisolated static func copy(_ packing: Packing, _ turn: Turn) {
+        let shot = packing.shot
+        guard let copied = packing.copied(shot) else { return }
+        Handback.leave {
+            // Marked or cropped since: what was hidden in the meantime is not handed out any more.
+            guard packing.shot == shot else {
+                Library.shared.inBackground { copy(packing, turn) }
+                return
+            }
+            put(copied.png, copied.tiff, turn)
+        }
+    }
+
+    /// Whatever was copied after the capture was taken stays, and so does a newer capture.
+    private static func put(_ png: Data, _ tiff: Data?, _ turn: Turn) {
+        let changes = board.changeCount
+        guard turn.number > last.number, changes == turn.changes || changes == last.changes else { return }
+        _ = write(png, tiff)
+        last = (turn.number, board.changeCount)
     }
 
     @discardableResult
@@ -47,10 +88,10 @@ enum Exporter {
     }
 
     /// A name in `folder` that is not taken: the plain one, or with 2, 3 and so on after it.
-    static func freeName(_ base: String, ext: String, in folder: URL) -> URL {
+    nonisolated static func freeName(_ base: String, ext: String, in folder: URL, besides claimed: Set<String> = []) -> URL {
         var candidate = folder.appendingPathComponent("\(base).\(ext)")
         var number = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        while claimed.contains(candidate.path) || FileManager.default.fileExists(atPath: candidate.path) {
             candidate = folder.appendingPathComponent("\(base) \(number).\(ext)")
             number += 1
         }
@@ -62,21 +103,70 @@ enum Exporter {
         guard let shot = Library.shared.shot(id), let image = Library.shared.rendered(id) else { return .failure(.nothing) }
         let format = format ?? Preferences.shared.format
         let folder = folder ?? Preferences.shared.saveFolder
+        let (result, tried) = write(shot, format, to: folder) { PictureFile.data(image, format: format, scale: shot.scale) }
+        if tried { FolderAccess.noteAsked(folder) }
+        return result
+    }
+
+    /// Files are saved one after another. macOS's question about a folder, or a slow disk, holds up only this.
+    static let saver = DispatchQueue(label: "com.ysr.dotsnap.saver", qos: .userInitiated)
+
+    nonisolated private static let room = DispatchSemaphore(value: Packing.most)
+
+    /// Saves a new capture without holding up the main thread, and says there how it went.
+    static func save(_ packing: Packing, as format: FileFormat, to folder: URL, then done: @escaping @MainActor (Result<URL, Failure>) -> Void) {
+        room.wait()
+        saver.async {
+            defer { room.signal() }
+            autoreleasepool {
+                let (result, tried) = write(packing.shot, format, to: folder) {
+                    var shot = packing.shot
+                    var data = packing.saved(shot, as: format)
+                    // Marked or cropped since: what was hidden in the meantime is not written any more.
+                    while packing.shot != shot {
+                        shot = packing.shot
+                        data = packing.saved(shot, as: format)
+                    }
+                    return data
+                }
+                Handback.leave {
+                    if tried { FolderAccess.noteAsked(folder) }
+                    done(result)
+                }
+            }
+        }
+    }
+
+    /// Waits until the new captures that are to be saved have been.
+    static func flush() {
+        saver.sync {}
+    }
+
+    nonisolated private static let naming = NSLock()
+    /// Files that are being written: their names are taken, though nothing is there yet.
+    nonisolated(unsafe) private static var claimed: Set<String> = []
+
+    /// Writes the file, and says too whether it got as far as trying: writing into the Desktop, Documents or
+    /// Downloads is what brings up macOS's question about that folder.
+    nonisolated static func write(_ shot: Shot, _ format: FileFormat, to folder: URL, _ pack: () -> Data?) -> (result: Result<URL, Failure>, tried: Bool) {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
-            return .failure(.folder(folder.path))
+            return (.failure(.folder(folder.path)), false)
         }
-        guard let data = PictureFile.data(image, format: format, scale: shot.scale) else { return .failure(.nothing) }
-        let file = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder)
-        // Writing into the Desktop, Documents or Downloads is what brings up macOS's question about that folder.
-        defer { FolderAccess.noteAsked(folder) }
+        guard let data = pack() else { return (.failure(.nothing), false) }
+        let file = naming.withLock {
+            let free = freeName(ShotWords.fileName(shot.date), ext: format.ext, in: folder, besides: claimed)
+            claimed.insert(free.path)
+            return free
+        }
+        defer { naming.withLock { _ = claimed.remove(file.path) } }
         do {
             try data.write(to: file, options: .atomic)
-            return .success(file)
+            return (.success(file), true)
         } catch {
-            if let place = FolderAccess.guarded(folder), !FolderAccess.reachable(place.root) { return .failure(.notAllowed(place.name)) }
-            return .failure(.write(error.localizedDescription))
+            if let place = FolderAccess.guarded(folder), !FolderAccess.reachable(place.root) { return (.failure(.notAllowed(place.name)), true) }
+            return (.failure(.write(error.localizedDescription)), true)
         }
     }
 

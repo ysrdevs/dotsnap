@@ -35,7 +35,10 @@ enum Capturer {
         }
         busy = true
         lastError = nil
-        defer { busy = false }
+        defer {
+            busy = false
+            tell()
+        }
         do {
             let source = Screens.source
             let screens = source.screens()
@@ -77,12 +80,48 @@ enum Capturer {
     }
 
     private static func finish(_ picture: CGImage, mode: CaptureMode, source: String, scale: CGFloat, on screen: ScreenInfo) -> Shot {
-        let shot = Library.shared.add(picture, mode: mode, source: source, scale: Double(scale))
         let preferences = Preferences.shared
-        if preferences.copiesAfterCapture { Clipboard.copy(picture, scale: Double(scale)) }
-        if preferences.savesAfterCapture, case .failure(let failure) = Exporter.save(shot.id) { lastError = failure.localizedDescription }
-        taken(shot, screen)
+        let turn = preferences.copiesAfterCapture ? Clipboard.turn() : nil
+        let format = preferences.savesAfterCapture ? preferences.format : nil
+        // Nothing here waits for the picture to be packed: the clipboard and the files get it a moment later.
+        let packing = Library.shared.take(picture, mode: mode, source: source, scale: Double(scale), savedAs: format) { packing in
+            if let turn { Clipboard.copy(packing, turn) }
+        }
+        if let format {
+            Exporter.save(packing, as: format, to: preferences.saveFolder) { result in
+                if case .failure(let failure) = result { lastError = failure.localizedDescription }
+            }
+        }
+        let shot = packing.shot
+        Library.shared.makeThumb(packing) {
+            untold.append((shot, screen))
+            tell()
+        }
         return shot
+    }
+
+    /// New captures `taken` has not been called with yet.
+    private static var untold: [(Shot, ScreenInfo)] = []
+
+    /// Not while another capture is being taken: what is put on the screen then could end up in its picture.
+    private static func tell() {
+        guard !busy else { return }
+        let ready = untold
+        untold = []
+        ready.forEach { taken($0.0, $0.1) }
+    }
+
+    /// Waits until every capture taken so far is on the clipboard, in the history and in the folder, each as
+    /// far as it is meant to be. For checks, and before the app quits.
+    static func settle() {
+        func wait() {
+            repeat {
+                Library.shared.flush()
+                Exporter.flush()
+            } while Handback.take()
+        }
+        wait()
+        if Library.shared.writeAgain() { wait() }
     }
 
     /// Says what went wrong. A scratch home shows nothing: the words are kept for the checks.
