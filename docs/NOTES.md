@@ -84,8 +84,7 @@ deleted with their files. Files the user saved elsewhere are theirs and are neve
 
 Files are written one after another off the main thread, and nothing waits for them but quitting. The room
 they take, shown in Settings, is counted in the same line after the writes ahead of it (`Library.measure`), and
-the row says it when it is known. While the window is closed it does not follow the history either: it is
-brought up to date when it is shown (`MainWindow.show`), so a capture taken meanwhile does not wait for it.
+the row says it when it is known. It is counted again whenever a file comes into the folder or leaves it.
 
 ## Drawing
 

@@ -224,7 +224,7 @@ final class RootView: FlippedView {
             self?.show(.capture)
         }
         NotificationCenter.default.addObserver(forName: Library.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.libraryChanged() }
+            MainActor.assumeIsolated { self?.refresh() }
         }
         refresh()
     }
@@ -237,21 +237,6 @@ final class RootView: FlippedView {
     func show(_ pane: Pane) {
         self.pane = pane
         refresh()
-    }
-
-    /// Whether a window is put away: closed, or not shown yet. One in the Dock or hidden with the app comes
-    /// back by macOS's own hand, without `MainWindow.show`, so it is not.
-    static func isAway(_ window: NSWindow?) -> Bool {
-        guard let window else { return true }
-        return !window.isVisible && !window.isMiniaturized && !NSApp.isHidden
-    }
-
-    /// Follows the history while the window is up. A window that is put away is made right when it is shown
-    /// (`MainWindow.show`), so a capture taken meanwhile does not wait for it. It only lets go of a capture
-    /// that is no longer the chosen one, so nothing can be done to that one by mistake.
-    private func libraryChanged() {
-        guard Self.isAway(window) else { return refresh() }
-        if !editor.isHidden, let open = editor.editor, open.shot.id != Library.shared.selected { editor.show(nil) }
     }
 
     func refresh() {

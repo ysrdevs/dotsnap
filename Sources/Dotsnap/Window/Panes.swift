@@ -382,7 +382,7 @@ final class SettingsPane: FlippedView {
     let check = QuietButton("Check Now")
     private(set) var historyRow: SettingRow?
     /// The room last measured, and the captures it was measured for.
-    private var room: (kept: [String], bytes: Int64)?
+    private(set) var room: (kept: [String], bytes: Int64)?
     private var loginRow: SettingRow?
     private var colourRow: SettingRow?
     private var colours: [Accent: Swatchlike] = [:]
@@ -534,6 +534,10 @@ final class SettingsPane: FlippedView {
 
         NotificationCenter.default.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
+        }
+        // The small copies may be written after the captures they are of, so the room is counted again.
+        Library.shared.watchFiles { [weak self] in
+            if self?.isHidden == false { self?.measureRoom() }
         }
     }
 

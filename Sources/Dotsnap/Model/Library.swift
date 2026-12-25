@@ -21,6 +21,7 @@ final class Library {
     private var veils: [String: Veil] = [:]
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
+    private var watch: DispatchSourceFileSystemObject?
 
     private init() {
         folder = App.home.appendingPathComponent("Captures", isDirectory: true)
@@ -189,5 +190,16 @@ final class Library {
             let bytes = files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
             DispatchQueue.main.async { answer(bytes) }
         }
+    }
+
+    /// Calls `changed` whenever a file has come into the history's folder or left it, however late it is written.
+    func watchFiles(_ changed: @escaping @MainActor () -> Void) {
+        let place = open(folder.path, O_EVTONLY | O_CLOEXEC)
+        guard place >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: place, eventMask: .write, queue: .main)
+        source.setEventHandler { MainActor.assumeIsolated { changed() } }
+        source.setCancelHandler { close(place) }
+        source.resume()
+        watch = source
     }
 }

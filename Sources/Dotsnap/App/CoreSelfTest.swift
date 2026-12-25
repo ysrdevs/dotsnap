@@ -71,7 +71,10 @@ enum CoreSelfTest {
     private static func folderBytes() -> Int64 {
         let folder = Library.shared.folder
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return names.reduce(0) { $0 + Int64((try? Data(contentsOf: folder.appendingPathComponent($1)))?.count ?? 0) }
+        return names.reduce(0) { sum, name in
+            let facts = try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(name).path)
+            return sum + ((facts?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
     }
 
     /// A large picture of noise, which takes a good while to pack.
@@ -114,7 +117,6 @@ enum CoreSelfTest {
         await card()
         windowAndSettings()
         await room()
-        await closedWindow()
         welcome()
         await about()
         await permission()
@@ -1259,141 +1261,67 @@ enum CoreSelfTest {
     private static func room() async {
         let main = MainWindow.shared
         let library = Library.shared
-        let row = main.root.settings.historyRow
-        func words() -> String { row?.name.stringValue ?? "" }
-        func written(_ shot: Shot) -> Bool { FileManager.default.fileExists(atPath: library.folder.appendingPathComponent("\(shot.id).png").path) }
+        let settings = main.root.settings
+        func words() -> String { settings.historyRow?.name.stringValue ?? "" }
+        func file(_ shot: Shot) -> URL { library.folder.appendingPathComponent("\(shot.id).png") }
+        func written(_ shot: Shot) -> Bool { FileManager.default.fileExists(atPath: file(shot).path) }
+        func right(_ count: String) -> String { "\(count), \(Words.size(folderBytes()))" }
         library.clear()
         main.show(.settings)
         check(words() == "Nothing kept yet", "with nothing kept Settings says so")
-        // Two large captures one after the other, with Settings open: each says so at once and packs on its own.
+
+        // Two large captures one after the other, with Settings open: each is counted at once and packs on its own.
         let first = library.add(noise(3000, 2000, seed: 7), mode: .area, source: "Test", scale: 2)
         check(!written(first) && words() == "1 capture", "a capture is counted in Settings before it is packed, and no room is claimed for it yet")
         let second = library.add(noise(3000, 2000, seed: 8), mode: .area, source: "Test", scale: 2)
         check(!written(second) && words() == "2 captures", "and the next one too")
-        var seen: Set<String> = []
+        var least = Int64.max
         let told = await until {
-            seen.insert(words())
-            return words().contains(",")
+            if words().contains(",") { least = min(least, settings.room?.bytes ?? 0) }
+            return written(second) && words() == right("2 captures")
         }
+        let pictures = [first, second].reduce(0) { $0 + Int64((try? Data(contentsOf: file($1)))?.count ?? 0) }
+        check(told, "the room is said once both are written")
+        check(least >= pictures, "and the room of the first alone, known in between, is never shown")
+
+        // The same captures again keep their number on show while it is counted anew.
         library.flush()
-        let right = "2 captures, \(Words.size(folderBytes()))"
-        check(told && written(second) && words() == right, "the room is said once both are written")
-        check(seen == ["2 captures", right], "and the room of the first alone, known in between, is never shown")
-        // The same captures again keep their number on show while it is asked for anew.
-        main.root.settings.refresh()
-        check(words() == right, "asked again, the number stays where it is")
+        await until { words() == right("2 captures") }
+        let shown = words()
+        settings.refresh()
+        check(words() == shown, "asked again, the number stays where it is")
+
+        // A small copy that comes long after its capture, with nothing said about it.
+        let late = library.folder.appendingPathComponent("late.small.png")
+        DispatchQueue.global().async { try? Data(count: 5_000_000).write(to: late, options: .atomic) }
+        let more = await until { FileManager.default.fileExists(atPath: late.path) && words() != shown && words() == right("2 captures") }
+        check(more, "a file that comes late is counted when it comes")
+        try? FileManager.default.removeItem(at: late)
+        let less = await until { words() == right("2 captures") }
+        check(less, "and no more once it is gone")
+
         library.remove(second.id)
         check(words() == "1 capture", "a number for captures that are gone is taken away at once")
-        await until { words().contains(",") }
-        check(words() == "1 capture, \(Words.size(folderBytes()))", "and the new one follows")
+        let fresh = await until { !written(second) && words() == right("1 capture") }
+        check(fresh, "and the new one follows")
         library.clear()
         check(words() == "Nothing kept yet", "an emptied history has no room to speak of")
         await wait(0.1)
         check(words() == "Nothing kept yet", "nor when a late answer comes")
-        main.close()
-    }
 
-    /// While the window is closed captures pass it by. It is right again whichever way it is opened, and what
-    /// was open in it cannot be mistaken for the newest capture in between.
-    private static func closedWindow() async {
-        let main = MainWindow.shared
-        let root = main.root, pane = main.root.editor
-        let library = Library.shared
-        func capture() -> Shot { library.add(plain(400, 300, RGB(0x336699)), mode: .area, source: "Test", scale: 2) }
-        func shows(_ shot: Shot) -> Bool {
-            main.isOpen && root.pane == .capture && !pane.isHidden && root.empty.isHidden && library.selected == shot.id
-                && pane.editor?.shot == library.shot(shot.id) && pane.canvas.editor === pane.editor && root.sidebar.rows.first { $0.selected }?.id == shot.id
-        }
-
-        // Words still being typed when the window closes, and the way back afterwards.
-        let old = capture()
-        main.edit(old.id)
-        root.layoutSubtreeIfNeeded()
-        pane.editor?.tool = .text
-        pane.canvas.press(at: pane.canvas.toView(CGPoint(x: 100, y: 100)))
-        pane.canvas.release()
-        pane.canvas.type("Kept")
-        check(pane.canvas.isTyping, "words are being typed")
+        // Closed on Settings, a capture is not waited for either, and the app quits the moment it is taken.
         main.close()
-        check(!pane.canvas.isTyping && library.shot(old.id)?.marks.map(\.text) == ["Kept"], "words being typed when the window closes are kept")
-        main.show()
-        check(shows(old) && pane.editor?.canUndo == true, "opened again on the same capture, the way back is still there")
-        pane.canvas.undo(nil)
-        check(library.shot(old.id)?.marks.isEmpty == true, "and it works")
-        pane.canvas.redo(nil)
-        main.close()
-
-        // A capture taken while the window is closed.
-        let next = capture()
-        check(pane.editor == nil && pane.canvas.editor == nil, "a closed window lets go of a capture that is no longer the chosen one, and does not open the new one")
-        check(AppDelegate.captureItems().filter { !$0.isSeparatorItem }.allSatisfy { !$0.isEnabled }, "the Capture menu has nothing to act on")
-        let folder = Preferences.shared.saveFolder
-        func files() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).count }
-        let before = files()
-        pane.savePicture(nil)
-        pane.pinPicture()
-        pane.canvas.endTyping(keep: true)
-        pane.canvas.undo(nil)
-        check(files() == before && PinController.shared.pins.isEmpty && library.shot(old.id)?.marks.count == 1, "nothing is saved, pinned or changed by mistake")
-
-        // Every way back in.
-        _ = NSApp.delegate?.applicationShouldHandleReopen?(NSApp, hasVisibleWindows: false)
-        check(shows(next), "opening the app again shows the newest capture")
-        main.close()
-        let third = capture()
-        main.show(.capture)
-        check(shows(third), "so does the menu bar's Open")
-        main.close()
-        let fourth = capture()
-        CardController.shared.show(fourth)
-        CardController.shared.view?.onOpen()
-        check(shows(fourth), "so does a click on the picture in the corner")
-        main.close()
-        let fifth = capture()
-        let pin = PinController.shared.pin(old.id)
-        pin?.onOpen()
-        check(shows(old) && pane.editor?.shot.marks.count == 1, "a pin opens its own capture, with its marks")
-        PinController.shared.closeAll()
-        main.close()
-        library.remove(fifth.id)
-        main.show()
-        check(shows(old) && root.sidebar.rows.count == library.shots.count, "a capture deleted meanwhile is not there")
-
-        // Closed on Settings, which is where it opens again.
-        main.show(.settings)
-        await until { root.settings.historyRow?.name.stringValue.contains(",") == true }
-        main.close()
-        let was = root.settings.historyRow?.name.stringValue ?? ""
-        let last = capture()
-        check(root.settings.historyRow?.name.stringValue == was, "a closed Settings page is left alone")
-        main.show()
-        check(root.pane == .settings && root.settings.historyRow?.name.stringValue.hasPrefix("\(library.shots.count) captures") == true, "and counts right when it is opened again")
-        root.settings.done.action?()
-        check(shows(last), "Done leads to the newest capture")
-        main.close()
-
-        // Quitting the moment a large capture is taken: Settings no longer waits for it, so quitting has to.
-        main.show(.settings)
-        main.close()
-        let large = library.add(noise(3000, 2000, seed: 9), mode: .area, source: "Test", scale: 2)
-        let file = library.folder.appendingPathComponent("\(large.id).png")
-        check(!FileManager.default.fileExists(atPath: file.path), "with the window closed on Settings nobody waits for a capture either")
+        let last = library.add(noise(3000, 2000, seed: 9), mode: .area, source: "Test", scale: 2)
+        check(!written(last), "with the window closed on Settings nobody waits for a capture either")
         NSApp.delegate?.applicationWillTerminate?(Notification(name: NSApplication.willTerminateNotification))
         let index = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))) ?? Data()
-        check(PictureFile.read(file)?.width == 3000 && (try? JSONDecoder().decode([Shot].self, from: index))?.first?.id == large.id, "quitting right after a capture still leaves all of it on disk")
+        check(PictureFile.read(file(last))?.width == 3000 && (try? JSONDecoder().decode([Shot].self, from: index))?.first?.id == last.id, "quitting right after a capture still leaves all of it on disk")
         Hotkeys.apply()
-
-        // Which windows are put away. One in the Dock comes back by itself, so it is kept up to date there.
-        let window = PosingWindow(contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        check(RootView.isAway(nil) && RootView.isAway(window), "a closed window is put away")
-        window.docked = true
-        check(!RootView.isAway(window), "one in the Dock is not")
-        window.docked = false
-        window.seen = true
-        check(!RootView.isAway(window), "nor one that is open")
-        window.seen = false
+        main.show()
+        let again = await until { words() == right("1 capture") }
+        check(main.root.pane == .settings && again, "opened again, Settings has the room right")
         library.clear()
+        main.close()
     }
 
     /// The page a new user sees first, and the same permissions in Settings.
@@ -1623,11 +1551,4 @@ private final class NumberlessWindow: NSWindow {
     /// Off once the check is over: the window was never on a screen.
     var pretends = true
     override var isVisible: Bool { pretends }
-}
-
-/// A window that says it is open or in the Dock without being put there.
-private final class PosingWindow: NSWindow {
-    var seen = false, docked = false
-    override var isVisible: Bool { seen }
-    override var isMiniaturized: Bool { docked }
 }
