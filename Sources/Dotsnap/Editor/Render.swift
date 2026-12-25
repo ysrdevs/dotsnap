@@ -45,23 +45,6 @@ final class Veil {
         blurred[radius] = result
         return result
     }
-
-    /// Makes what a capture's hidden parts are cut from.
-    func prepare(for shot: Shot) {
-        for mark in shot.marks where mark.kind == .hide { _ = source(for: mark, scale: shot.scale) }
-    }
-
-    /// What a hidden part is cut from, by its way of hiding and its weight.
-    func source(for mark: Mark, scale: CGFloat) -> CGImage {
-        let size = max(Int((Render.pick(Render.hideSizes, mark.weight) * scale).rounded()), 2)
-        return mark.style == .pixelate ? blocks(size) : blur(size)
-    }
-
-    /// Takes over what another one, of the same picture, has made.
-    func adopt(_ other: Veil) {
-        pixelated.merge(other.pixelated) { mine, _ in mine }
-        blurred.merge(other.blurred) { mine, _ in mine }
-    }
 }
 
 /// Draws a capture with everything marked on it. The one place marks are drawn: the editor, the clipboard, a
@@ -144,8 +127,14 @@ enum Render {
             let rect = mark.rect
             guard rect.width >= 1, rect.height >= 1 else { return }
             context.clip(to: rect)
-            context.interpolationQuality = mark.style == .pixelate ? .none : .high
-            put(veil.source(for: mark, scale: scale), in: shot.full, context)
+            let size = max(Int((pick(hideSizes, mark.weight) * scale).rounded()), 2)
+            if mark.style == .pixelate {
+                context.interpolationQuality = .none
+                put(veil.blocks(size), in: shot.full, context)
+            } else {
+                context.interpolationQuality = .high
+                put(veil.blur(size), in: shot.full, context)
+            }
         case .highlight:
             let rect = mark.rect
             guard rect.width >= 1, rect.height >= 1 else { return }

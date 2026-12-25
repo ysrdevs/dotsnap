@@ -102,16 +102,20 @@ A capture opens with Select as its tool, not a drawing one: a click on a picture
 
 The pictures of the last few captures are held, and one of those is shown at once. Any other has to be unpacked
 from its PNG first, which takes far longer than a frame for a whole screen. ImageIO does that when a picture is
-first drawn, so `CanvasView` has it drawn once in the background (`unpack`), as it will be shown, and the
-window never stops for it. Until then the capture's small copy lies in exactly the picture's place. The `Editor`
-is there from the start, with the picture still packed: tools, marks, undo and zoom work as ever, and Copy, Save
-and Pin draw from the picture itself, waiting for what is left of the unpacking. So does the canvas as soon as a
-mark is drawn or a crop is changed, since the small copy does not show it.
+first drawn and keeps the result with it, so `CanvasView.show` has it drawn once in the background and only then
+opens the capture as any other. Meanwhile there is no open capture: the canvas is as empty as before the first
+one, and the small copy lies where the picture will be.
+
+There is one rule for that time. Whoever wants to do something, be it a click, a key, a tool, Copy or a menu, asks
+for `editor`, and asking for it opens the capture on the spot first. So nothing ever works on a half-opened
+capture, and the worst that can happen is the wait there would have been without all this. Only a look at what is
+on show and where it lies goes by `onShow`, which opens nothing.
 
 The last capture chosen wins. Two at most are unpacked at a time, and one that was passed over before its turn
-never is. Nothing else is kept: macOS holds what it has unpacked together with the picture and lets go of it when
-memory is short, as before. A capture changed in this run shows the plain well and not its small copy, which could
-still be the one from before a part was hidden (`Library.smallCopyAtHand`).
+never is. macOS may let go of an unpacked picture when memory is short: drawing it then unpacks it again, as ever.
+The small copy is shown only for a capture nobody has changed since the captures were read, which has only ever had
+that one (`Library.smallCopy`). Any other shows the plain well, so that nothing hidden since can be seen in an old
+copy.
 
 ### A closer look
 
