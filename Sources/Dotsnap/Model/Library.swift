@@ -19,6 +19,10 @@ final class Library {
     private var recent: [String] = []
     private var thumbs: [String: CGImage] = [:]
     private var veils: [String: Veil] = [:]
+    /// Large pictures read from their file and not unpacked yet: drawing one the first time takes a moment.
+    private var packed: Set<String> = []
+    /// The captures of an earlier run as they were read, each until it is changed.
+    private var asRead: [String: Shot] = [:]
     /// Files are written one after another, off the main thread: a large screen takes a moment to pack.
     private let writer = DispatchQueue(label: "com.ysr.dotsnap.library", qos: .utility)
 
@@ -36,6 +40,7 @@ final class Library {
     func load() {
         guard let data = try? Data(contentsOf: index), let read = try? JSONDecoder().decode([Shot].self, from: data) else { return }
         shots = read.filter { FileManager.default.fileExists(atPath: pictureFile($0.id).path) }
+        asRead = Dictionary(shots.map { ($0.id, $0) }) { first, _ in first }
         if selected == nil { selected = shots.first?.id }
         announce()
     }
@@ -97,7 +102,25 @@ final class Library {
         // A picture that is still being written is in `pictures`, so the file is whole by the time it is read.
         guard let read = PictureFile.read(pictureFile(id)) else { return nil }
         remember(read, for: id)
+        // A small one is unpacked within a frame.
+        if read.width * read.height > 1_000_000 { packed.insert(id) }
         return read
+    }
+
+    /// Whether drawing this picture of a capture would first have to unpack it.
+    func isPacked(_ id: String, _ picture: CGImage) -> Bool { packed.contains(id) && pictures[id] === picture }
+
+    /// Says that a picture has been drawn. One let go of and read again since is another, still packed.
+    func setUnpacked(_ id: String, _ picture: CGImage) {
+        if pictures[id] === picture { packed.remove(id) }
+    }
+
+    /// The small copy in memory, if it is sure to show the capture as it is now. That is so only while nothing
+    /// was changed since the captures were read: there has been no other copy then. After a change the old one
+    /// can turn up again until its file is gone, and what was hidden since would be seen in it.
+    func smallCopy(_ id: String) -> CGImage? {
+        guard let shot = shot(id), asRead[id] == shot else { return nil }
+        return thumbs[id]
     }
 
     func veil(_ id: String) -> Veil? {
@@ -134,6 +157,7 @@ final class Library {
     func update(_ shot: Shot) {
         guard let at = shots.firstIndex(where: { $0.id == shot.id }), shots[at] != shot else { return }
         shots[at] = shot
+        asRead[shot.id] = nil
         thumbs[shot.id] = nil
         let small = thumbFile(shot.id)
         writer.async { try? FileManager.default.removeItem(at: small) }

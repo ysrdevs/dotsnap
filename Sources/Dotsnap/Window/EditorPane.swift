@@ -227,7 +227,8 @@ final class DragGrip: NSView {
 @MainActor
 final class EditorPane: FlippedView {
     let canvas = CanvasView()
-    private(set) var editor: Editor?
+    /// The capture being worked on: the canvas opens it first if it is still waiting for its picture.
+    var editor: Editor? { canvas.editor }
 
     private let title = Make.label(size: 20, weight: .semibold, color: Look.text)
     private let facts = Make.label(size: 12.5, color: Look.secondary)
@@ -320,17 +321,15 @@ final class EditorPane: FlippedView {
     /// Shows a capture. The same one again keeps its tool, its chosen mark and its way back.
     func show(_ shot: Shot?) {
         guard let shot else {
-            editor = nil
             canvas.editor = nil
             return
         }
         // Another capture, or this one changed from outside the editor.
-        if editor?.shot.id != shot.id || (editor?.shot != shot && !canvas.isBusy) {
+        let open = canvas.onShow
+        if open?.shot.id != shot.id || (open?.shot != shot && !canvas.isBusy) {
             canvas.endTyping(keep: true)
             guard let picture = Library.shared.picture(shot.id), let veil = Library.shared.veil(shot.id) else { return }
-            let editor = Editor(shot: shot, picture: picture, veil: veil)
-            self.editor = editor
-            canvas.editor = editor
+            canvas.show(Editor(shot: shot, picture: picture, veil: veil))
             lastSaved = nil
         }
         refresh()
@@ -346,7 +345,7 @@ final class EditorPane: FlippedView {
     }
 
     func refresh() {
-        guard let editor else { return }
+        guard let editor = canvas.onShow else { return }
         let shot = editor.shot
         title.stringValue = shot.title
         facts.stringValue = Self.facts(for: shot)

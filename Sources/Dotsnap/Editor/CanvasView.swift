@@ -6,10 +6,24 @@ import AppKit
 /// the size it is shown at. Nothing is drawn while nothing changes.
 @MainActor
 final class CanvasView: FlippedView, NSTextFieldDelegate {
+    /// The capture being worked on. Everything done to it asks for it here, and one that is still waiting for
+    /// its picture is opened on the spot before it is handed out: nothing ever works on a half-opened one.
     var editor: Editor? {
+        get {
+            stopWaiting()
+            return current
+        }
+        set {
+            waiting?.work?.cancel()
+            waiting = nil
+            current = newValue
+        }
+    }
+    private var current: Editor? {
         didSet {
             endTyping(keep: true)
-            ground = nil
+            ground = ready
+            ready = nil
             // Another capture is shown whole again.
             if editor?.shot.id != oldValue?.shot.id {
                 chosenZoom = nil
@@ -36,6 +50,8 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     /// once for a size and a place: drawing a mark over it is then a plain copy, and moving the picture
     /// keeps what was in view and draws only what comes into it.
     private var ground: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
+    /// The same, made in the background for the capture that is about to be opened.
+    private var ready: (image: CGImage, key: String, frame: CGRect, seen: CGRect)?
 
     private enum Drag {
         case draw(String)
@@ -65,6 +81,17 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     private var hurried = false
     private var finish: DispatchWorkItem?
     private var typing: (field: NSTextField, mark: Mark, isNew: Bool)?
+    /// A capture whose picture is being unpacked in the background, its small copy, and the unpacking once it
+    /// was asked for. There is no `current` one meanwhile.
+    private var waiting: (editor: Editor, small: CGImage?, work: Operation?)?
+    /// Two at a time: one that was passed over runs to its end, and the next need not wait for it. As urgent as
+    /// the main thread, which waits for it when something is done before the picture is there.
+    static let unpacker: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInteractive
+        return queue
+    }()
 
     static let margin: CGFloat = 28
     /// How close, in points, the pointer has to be to a handle or a thin mark.
@@ -92,30 +119,102 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
+    // MARK: Opening a capture
+
+    /// The capture on show, for a look at what it is and where it lies: asking for this one opens nothing.
+    var onShow: Editor? { waiting?.editor ?? current }
+    var isWaiting: Bool { waiting != nil }
+
+    /// Shows another capture. While a picture that is still packed is unpacked in the background the small copy
+    /// lies in its place, and then it is opened as any other. Whatever is done before that opens it at once.
+    func show(_ next: Editor) {
+        guard onShow?.shot.id != next.shot.id, Library.shared.isPacked(next.shot.id, next.picture) else {
+            editor = next
+            return
+        }
+        editor = nil
+        waiting = (next, Library.shared.smallCopy(next.shot.id), nil)
+        layStandIn()
+    }
+
+    private func stopWaiting() {
+        guard let next = waiting?.editor else { return }
+        editor = next
+        Library.shared.setUnpacked(next.shot.id, next.picture)
+    }
+
+    /// Lays the small copy, or nothing if there is none, where the picture will be.
+    private func layStandIn() {
+        guard let waiting, bounds.width > 0 else { return }
+        let frame = sheetFrame
+        withoutAnimation {
+            sheet.isHidden = waiting.small == nil
+            sheet.frame = frame
+            sheet.borderWidth = 1
+            sheet.contents = waiting.small
+        }
+        guard waiting.work == nil else { return }
+        let work = unpack(waiting.editor, into: frame)
+        self.waiting?.work = work
+    }
+
+    /// Unpacks a picture by drawing it once where it will be shown. macOS keeps what it has unpacked with the
+    /// picture, so drawing the very same one again is quick, and what was drawn is the ground to begin with. If
+    /// that does not fit any more, or never did, `redraw` makes its own as ever.
+    private func unpack(_ next: Editor, into frame: CGRect) -> Operation {
+        let picture = next.picture, id = next.shot.id, full = next.shot.full
+        let zoom = zoom, shown = shown, scale = dotScale, key = groundKey(id, scale)
+        let work = BlockOperation { [weak self] in
+            let made = autoreleasepool {
+                Dots.bitmap(size: frame.size, scale: scale) { context in
+                    context.scaleBy(x: zoom, y: zoom)
+                    context.translateBy(x: -shown.minX, y: -shown.minY)
+                    context.interpolationQuality = .high
+                    Render.put(picture, in: full, context)
+                }
+            }
+            DispatchQueue.main.async {
+                Library.shared.setUnpacked(id, picture)
+                // One that was passed over only stays unpacked for when it is chosen again.
+                guard let self, self.waiting?.editor === next else { return }
+                // Shown as large as this, pixels are drawn as squares and not smoothed.
+                if zoom * scale < 1.99 { self.ready = made.map { ($0, key, frame, frame) } }
+                self.stopWaiting()
+            }
+        }
+        Self.unpacker.addOperation(work)
+        return work
+    }
+
+    /// The same for as long as the ground can be used again, moved or not.
+    private func groundKey(_ id: String, _ scale: CGFloat) -> String {
+        "\(id)|\(zoom)|\(scale)|\(shown)|\(sheetFrame.size)"
+    }
+
     // MARK: Where things are
 
     /// The part of the picture that is shown: all of it while cropping, otherwise what is kept.
     var shown: CGRect {
-        guard let editor else { return .zero }
-        return editor.tool == .crop ? editor.shot.full : editor.shot.frame
+        guard let onShow else { return .zero }
+        return onShow.tool == .crop ? onShow.shot.full : onShow.shot.frame
     }
 
     /// How many points of the view a pixel of the picture takes when all of the shown part is in view. Never
     /// more than it took on the screen it came from: left alone, a capture is not shown larger than life.
     var fit: CGFloat {
-        guard let editor, shown.width > 0, shown.height > 0 else { return 1 }
+        guard let onShow, shown.width > 0, shown.height > 0 else { return 1 }
         let room = CGSize(width: max(bounds.width - Self.margin * 2, 10), height: max(bounds.height - Self.margin * 2, 10))
-        return min(room.width / shown.width, room.height / shown.height, 1 / editor.scale)
+        return min(room.width / shown.width, room.height / shown.height, 1 / onShow.scale)
     }
 
     /// The largest a pixel is shown: eight times what it took on the screen it came from.
-    var most: CGFloat { max(Self.largest / (editor?.scale ?? 1), fit) }
+    var most: CGFloat { max(Self.largest / (onShow?.scale ?? 1), fit) }
     static let largest: CGFloat = 8
 
     /// How many points of the view a pixel of the picture takes now: the fit, or what scrolling chose.
     var zoom: CGFloat {
         let fit = fit
-        guard let chosenZoom, editor != nil else { return fit }
+        guard let chosenZoom, onShow != nil else { return fit }
         return min(max(chosenZoom, fit), most)
     }
 
@@ -123,7 +222,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
     var isZoomed: Bool { zoom > fit * 1.001 }
 
     /// The size on show, in per cent of the size on the screen the capture came from.
-    var percent: Int { Int((zoom * (editor?.scale ?? 1) * 100).rounded()) }
+    var percent: Int { Int((zoom * (onShow?.scale ?? 1) * 100).rounded()) }
 
     /// Where the shown part lies in the view. What fits is in the middle. What does not can be moved, until
     /// an edge of the picture is the margin away from the edge of the view.
@@ -354,6 +453,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
                 field.contents = Dots.field(size: bounds.size, pitch: 10, scale: scale, color: RGB.white.cg(0.04))
             }
         }
+        if isWaiting { return layStandIn() }
         placeField()
         // A window being dragged larger or smaller is a size changing too.
         if inLiveResize, editor != nil { hurry() }
@@ -419,7 +519,7 @@ final class CanvasView: FlippedView, NSTextFieldDelegate {
             if !crisp, scale >= 2 { drawScale = scale / 2 }
         } else {
             // At rest: the picture at its best, made once for this size and place.
-            let key = "\(editor.shot.id)|\(zoom)|\(scale)|\(shown)|\(frame.size)"
+            let key = groundKey(editor.shot.id, scale)
             if ground?.key != key || ground?.frame != frame || ground?.seen != seen {
                 let old = ground?.key == key ? ground : nil
                 let made = Dots.bitmap(size: seen.size, scale: scale) { context in

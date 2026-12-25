@@ -99,6 +99,7 @@ enum CoreSelfTest {
         welcome()
         await about()
         await permission()
+        await opening()
         timing()
         nothingAsked()
         return SelfTest.finish()
@@ -1336,6 +1337,396 @@ enum CoreSelfTest {
         check(after != nil, "and captures work again")
         CardController.shared.dismiss()
         MainWindow.shared.close()
+    }
+
+    // MARK: Opening captures
+
+    /// A picture large enough to be unpacked in the background, no two alike, in any colours and depth. With
+    /// `clear`, one with round see-through corners.
+    private static func large(_ index: Int, _ width: Int = 2400, _ height: Int = 1500, space: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB), bits: Int = 8, clear: Bool = false) -> CGImage {
+        let info = clear ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: bits, bytesPerRow: 0, space: space!, bitmapInfo: info.rawValue)!
+        if clear {
+            context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height), cornerWidth: 90, cornerHeight: 90, transform: nil))
+            context.clip()
+            context.setAlpha(0.8)
+        }
+        for y in 0..<(height / 60) {
+            for x in 0..<(width / 60) {
+                let shade = Double((x * 37 + y * 91 + index * 53) % 256) / 255
+                context.setFillColor(red: shade, green: 1 - shade, blue: Double(index) / 14, alpha: 1)
+                context.fill(CGRect(x: x * 60, y: y * 60, width: 59, height: 58))
+            }
+        }
+        return context.makeImage()!
+    }
+
+    /// Puts these captures in place of the history, still packed in their files as an earlier run leaves them,
+    /// and shows none of them yet.
+    private static func leave(_ shots: [Shot], _ files: [Data]) {
+        let library = Library.shared
+        library.clear()
+        library.flush()
+        for (shot, file) in zip(shots, files) { try? file.write(to: library.folder.appendingPathComponent("\(shot.id).png")) }
+        try? JSONEncoder().encode(shots).write(to: library.folder.appendingPathComponent("captures.json"))
+        library.load()
+    }
+
+    private static func opening() async {
+        let library = Library.shared, main = MainWindow.shared, pane = main.root.editor, canvas = pane.canvas
+        let unpacker = CanvasView.unpacker
+        // Captures of every kind, two of them marked and one of them cropped.
+        let icc = CGColorSpace(name: CGColorSpace.adobeRGB1998)?.copyICCData().flatMap { CGColorSpace(iccData: $0) }
+        var pictures = (0..<14).map { large($0) }
+        pictures[1] = large(1, clear: true)
+        pictures[2] = large(2, space: CGColorSpace(name: CGColorSpace.displayP3))
+        pictures[3] = large(3, space: icc)
+        pictures[4] = large(4, bits: 16)
+        pictures[5] = large(5, bits: 16, clear: true)
+        var left = pictures.indices.map { Shot(date: Date().addingTimeInterval(-Double($0) * 60), mode: .screen, width: 2400, height: 1500, scale: 2) }
+        left[6].marks = [
+            Mark(kind: .hide, a: CGPoint(x: 200, y: 200), b: CGPoint(x: 700, y: 600)),
+            Mark(kind: .hide, a: CGPoint(x: 900, y: 200), b: CGPoint(x: 1300, y: 600), style: .blur),
+            Mark(kind: .box, a: CGPoint(x: 100, y: 700), b: CGPoint(x: 800, y: 900)),
+        ]
+        left[7].crop = CGRect(x: 300, y: 100, width: 700, height: 800)
+        let files = pictures.map { PictureFile.data($0, format: .png, scale: 2) ?? Data() }
+        func file(_ at: Int) -> URL { library.folder.appendingPathComponent("\(left[at].id).png") }
+        main.show(.capture)
+        leave(left, files)
+        await until { !canvas.isWaiting }
+        /// Chooses a capture, after letting go of it if it was open lately, so that it has to be read from its file.
+        func open(_ at: Int) {
+            if library.selected == left[at].id { library.selected = left[at == 9 ? 8 : 9].id }
+            for other in [10, 11, 12, 13] where other != at { _ = library.picture(left[other].id) }
+            library.selected = left[at].id
+            main.root.layoutSubtreeIfNeeded()
+        }
+        /// Whether the canvas shows what it would if everything were drawn from nothing.
+        func isRight() -> Bool {
+            guard !canvas.isWaiting, let shown = canvas.drawnImage?.bytes() else { return false }
+            canvas.forgetGround()
+            canvas.redraw()
+            return canvas.drawnImage?.bytes() == shown
+        }
+
+        // Every kind of picture: the small copy at once, in the place of the picture, and then the picture.
+        for (at, kind) in [(0, "a plain"), (1, "a see-through"), (2, "a Display P3"), (3, "a custom colour space"), (4, "a 16-bit"), (5, "a see-through 16-bit"), (6, "a hidden and marked"), (7, "a cropped")] {
+            unpacker.isSuspended = true
+            open(at)
+            let small = library.thumb(left[at].id), place = canvas.drawn.frame
+            let stood = canvas.isWaiting && canvas.drawnImage === small && place == canvas.sheetFrame && canvas.onShow?.shot == left[at]
+            unpacker.isSuspended = false
+            await until { !canvas.isWaiting }
+            check(stood && canvas.drawn.frame == place && canvas.drawnImage !== small, "\(kind) capture opened from its file shows its small copy at once, and then the picture in the same place")
+            // Against another canvas that was given the same file, read afresh, and drew it on the spot.
+            let fresh = PictureFile.read(file(at)), other = CanvasView(frame: canvas.frame)
+            main.root.addSubview(other)
+            if let fresh { other.editor = Editor(shot: left[at], picture: fresh, veil: Veil(fresh)) }
+            let same = canvas.drawnImage?.bytes()
+            other.removeFromSuperview()
+            check(same != nil && same == other.drawnImage?.bytes() && isRight(), "  the very same pixels as when it is drawn on the spot")
+            let used = pane.editor?.picture, wanted = fresh.flatMap { Render.image(left[at], picture: $0) }?.bytes()
+            let alike = used?.bitsPerComponent == fresh?.bitsPerComponent && used?.colorSpace == fresh?.colorSpace
+            check(wanted != nil && pane.editor?.rendered()?.bytes() == wanted && alike, "  and what is copied and saved is the same, in the picture's own colours and depth")
+        }
+        open(6)
+        await until { !canvas.isWaiting }
+        library.selected = left[0].id
+        library.selected = left[6].id
+        check(!canvas.isWaiting && isRight(), "a capture that was open a moment ago is shown at once")
+
+        // One rule for whatever is done before the picture is there: the capture is opened on the spot and then
+        // it is done. With nothing being unpacked the picture cannot come by itself, so each of these has to be
+        // what opened it, and has to end as it does on a capture that was open all along.
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { canvas.toView(CGPoint(x: x, y: y)) }
+        func stroke() { canvas.press(at: at(300, 200)); canvas.drag(to: at(900, 600)); canvas.release() }
+        let menu = { (title: String) in AppDelegate.captureItems().compactMap { $0 as? ActionItem }.first { $0.title == title }?.fire() }
+        var doings: [(String, () -> Void)] = [
+            ("a click", { canvas.press(at: at(400, 400)); canvas.release() }),
+            ("a click on a mark", { canvas.press(at: at(400, 700)); canvas.release() }),
+            ("a mark moved", { canvas.press(at: at(400, 700)); canvas.drag(to: at(500, 900)); canvas.release() }),
+            ("a drag", stroke),
+            ("words", { pane.tools[.text]?.action?(); canvas.press(at: at(300, 300)); canvas.type("Early words"); canvas.endTyping(keep: true) }),
+            ("a crop", { canvas.key("c", code: 0); canvas.press(at: at(900, 700)); canvas.drag(to: at(400, 300)); canvas.release(); canvas.key("", code: 36) }),
+            ("the Delete key", { canvas.key("", code: 51) }),
+            ("undo", { canvas.undo(nil) }),
+            ("redo", { canvas.redo(nil) }),
+            ("Space", { canvas.key(" ", code: 49); canvas.keyReleased(code: 49) }),
+            ("Command and plus", { canvas.key("=", code: 24, modifiers: .command); canvas.finishDrawing() }),
+            ("scrolling", { canvas.scroll(by: 60, precise: true, at: at(600, 300)); canvas.finishDrawing() }),
+            ("the life size", { canvas.showLifeSize(); canvas.finishDrawing() }),
+            ("Command-C", { canvas.copy(nil) }),
+            ("Copy", { pane.copy.action?() }),
+            ("Save", { pane.save.action?() }),
+            ("Pin", { pane.pin.action?() }),
+            ("the menu of the picture", { _ = pane.moreItems() }),
+            ("a colour", { pane.swatches[.blue]?.action?() }),
+            ("a weight", { pane.weights[2].action?() }),
+            ("Zoom In of the menu", { _ = menu("Zoom In"); canvas.finishDrawing() }),
+            ("drawing it again", { canvas.redraw() }),
+        ]
+        for tool in Tool.allCases {
+            doings.append(("the \(tool.title) button", { pane.tools[tool]?.action?() }))
+            doings.append(("the \(tool.title) key and a drag", { canvas.key(String(tool.key), code: 0); stroke(); canvas.endTyping(keep: true) }))
+        }
+        /// All there is to see and to keep after something was done.
+        func outcome() -> [String] {
+            let shot = library.shot(library.selected), clip = Clipboard.board.data(forType: .png)
+            let saved = pane.lastSaved.flatMap { try? Data(contentsOf: $0) }
+            if let file = pane.lastSaved { try? FileManager.default.removeItem(at: file) }
+            let pinned = PinController.shared.pins.map { "\($0.view.id) \($0.view.picture.width)" }
+            PinController.shared.closeAll()
+            return [
+                "\(shot?.id ?? "")", "\((shot?.marks ?? []).map(noted))", "\(String(describing: shot?.crop))", "\(canvas.percent) \(canvas.sheetFrame) \(canvas.isTyping)",
+                "\(String(describing: canvas.editor?.tool)) \(canvas.editor?.canUndo == true) \(canvas.editor?.canRedo == true) \(String(describing: canvas.editor?.chosenMark.map(noted)))",
+                "\(canvas.drawnImage?.bytes()?.hashValue ?? 0)", "\(clip?.hashValue ?? 0) \(saved?.hashValue ?? 0) \(pinned)",
+            ]
+        }
+        let ink = Preferences.shared.ink, weight = Preferences.shared.weight
+        var wrong: [String] = [], unopened: [String] = []
+        for (name, act) in doings {
+            var ends: [[String]] = []
+            for early in [true, false] {
+                leave([left[9], left[6]], [files[9], files[6]])
+                unpacker.isSuspended = true
+                Preferences.shared.ink = ink
+                Preferences.shared.weight = weight
+                Clipboard.board.clearContents()
+                open(6)
+                let waited = canvas.isWaiting
+                if !early { _ = canvas.editor }
+                act()
+                if !waited || canvas.isWaiting { unopened.append(name) }
+                ends.append(outcome())
+                unpacker.isSuspended = false
+            }
+            if ends[0] != ends[1] { wrong.append(name) }
+        }
+        check(unopened.isEmpty, "whatever is done to a capture that waits for its picture opens it on the spot \(unopened)")
+        check(wrong.isEmpty, "and ends as it does on a capture that was open all along: \(doings.count) things tried \(wrong)")
+        Preferences.shared.ink = ink
+        Preferences.shared.weight = weight
+
+        // Looking on changes nothing: the window's own drawing of itself does not end the waiting.
+        leave(left, files)
+        unpacker.isSuspended = true
+        open(0)
+        pane.refresh()
+        main.root.refresh()
+        main.root.sidebar.refresh()
+        canvas.needsLayout = true
+        main.root.layoutSubtreeIfNeeded()
+        check(canvas.isWaiting && !canvas.isZoomed, "refreshing and laying out the window go on waiting")
+        let size = main.window.frame.size
+        main.window.setContentSize(CGSize(width: 1000, height: 600))
+        main.root.layoutSubtreeIfNeeded()
+        check(canvas.isWaiting && canvas.drawn.frame == canvas.sheetFrame, "the small copy keeps to the picture's place when the window changes its size")
+        unpacker.isSuspended = false
+        await until { !canvas.isWaiting }
+        check(canvas.drawn.frame == canvas.sheetFrame && isRight(), "and so does the picture")
+        main.window.setContentSize(size)
+        main.root.layoutSubtreeIfNeeded()
+
+        // Passed over quickly: only the last one matters, and what has not begun by then is never unpacked.
+        await until { unpacker.operationCount == 0 }
+        leave(left, files)
+        unpacker.isSuspended = true
+        for _ in 0..<4 { for at in 0..<9 { library.selected = left[at].id } }
+        check(canvas.isWaiting && canvas.onShow?.shot.id == left[8].id && unpacker.operations.filter { !$0.isCancelled }.count == 1, "of many captures passed over in a row only the last is left to unpack")
+        unpacker.isSuspended = false
+        await until { !canvas.isWaiting }
+        check(pane.editor?.shot.id == left[8].id && isRight() && library.isPacked(left[7].id, library.picture(left[7].id)!), "and it is shown, with no other unpacked")
+        for at in 0..<9 { library.selected = left[at].id }
+        await until { !canvas.isWaiting && unpacker.operationCount == 0 }
+        await wait(0.02)
+        check(unpacker.maxConcurrentOperationCount == 2 && pane.editor?.shot.id == left[8].id && isRight(), "one that is passed over while it is unpacked is not shown when it is ready")
+
+        // What has just been hidden is never shown again, not even for a moment and not in an old small copy.
+        leave(left, files)
+        open(0)
+        check(library.smallCopy(left[0].id) != nil, "the small copy of a capture nobody changed can stand in for it")
+        library.flush()
+        let old = library.folder.appendingPathComponent("\(left[0].id).small.png"), before = try? Data(contentsOf: old)
+        canvas.editor?.add(Mark(kind: .hide, a: CGPoint(x: 100, y: 100), b: CGPoint(x: 1500, y: 900)))
+        canvas.editor?.commit()
+        library.flush()
+        // The worst case: the file from before is still there when the list asks.
+        try? before?.write(to: old)
+        _ = library.thumb(left[0].id)
+        unpacker.isSuspended = true
+        open(0)
+        check(before != nil && canvas.isWaiting && library.smallCopy(left[0].id) == nil && canvas.drawn.frame == .zero, "one that was changed shows the plain well until its picture is there")
+        canvas.undo(nil)
+        open(0)
+        check(library.smallCopy(left[0].id) == nil, "also when its marks are as they were again")
+        unpacker.isSuspended = false
+        await until { !canvas.isWaiting }
+        check(isRight(), "and then the picture")
+
+        // Deleting, a new capture, closing and opening from a pin, all before the picture is there.
+        leave(left, files)
+        unpacker.isSuspended = true
+        open(7)
+        library.remove(left[7].id)
+        check(library.selected == left[8].id && canvas.onShow?.shot.id == left[8].id, "deleting a capture before its picture is there shows the next one")
+        open(9)
+        let new = library.add(pictures[7], mode: .screen, source: "Test", scale: 2)
+        check(!canvas.isWaiting && pane.editor?.shot.id == new.id, "a capture taken meanwhile is shown at once")
+        open(9)
+        main.close()
+        main.edit(left[2].id)
+        check(canvas.onShow?.shot.id == left[2].id && main.isOpen, "a window closed meanwhile opens on the capture it is asked for")
+        unpacker.isSuspended = false
+        await until { !canvas.isWaiting && unpacker.operationCount == 0 }
+        await wait(0.02)
+        check(pane.editor?.shot.id == left[2].id && isRight(), "and nothing of the others comes after it")
+
+        // Half a file, and none.
+        try? files[11].prefix(files[11].count / 2).write(to: file(11))
+        for other in [0, 1, 2, 3] { _ = library.picture(left[other].id) }
+        library.selected = left[11].id
+        await until { !canvas.isWaiting }
+        check(!canvas.isWaiting && pane.editor?.shot.id == left[11].id && isRight(), "a half-written file ends in what can be read of it, not in waiting")
+        try? FileManager.default.removeItem(at: file(12))
+        for other in [0, 1, 2, 3] { _ = library.picture(left[other].id) }
+        library.selected = left[12].id
+        check(!canvas.isWaiting && pane.editor?.shot.id == left[11].id, "a missing one changes nothing on show")
+        open(13)
+        let caught = canvas.isWaiting
+        library.clear()
+        await until { !canvas.isWaiting }
+        check(caught && !canvas.isWaiting && pane.isHidden, "with every capture gone meanwhile nothing goes wrong")
+
+        // Everything in any order, against the same with every capture opened on the spot.
+        let small = (0..<9).map { large($0, 1200, 900) }
+        let packed = small.map { PictureFile.data($0, format: .png, scale: 2) ?? Data() }
+        let some = small.indices.map { Shot(date: Date().addingTimeInterval(-Double($0) * 60), mode: .screen, width: 1200, height: 900, scale: 2) }
+        for seed in 1...3 as ClosedRange<UInt64> {
+            var ends: [[String]] = [], met = 0
+            for atOnce in [false, true] {
+                Preferences.shared.ink = ink
+                Preferences.shared.weight = weight
+                leave(some, packed)
+                ends.append(await walk(seed, atOnce: atOnce) { if canvas.isWaiting { met += 1 } })
+            }
+            let differs = zip(ends[0], ends[1]).first { $0 != $1 }
+            check(ends[0] == ends[1] && met > 5, "80 things done in a random order, \(met) of them before a picture was there, end as with every picture there \(differs.map { String($0.0.prefix(40)) } ?? "")")
+        }
+        Preferences.shared.ink = ink
+        Preferences.shared.weight = weight
+        library.clear()
+        library.flush()
+    }
+
+    /// A mark without its name, which is another each time.
+    private static func noted(_ mark: Mark) -> String {
+        "\(mark.kind) \(mark.a) \(mark.b) \(mark.ink) \(mark.weight) \(mark.text) \(mark.number) \(mark.style)"
+    }
+
+    /// Does 80 things to the captures that are there, in an order that `seed` decides, and says what came of
+    /// each. With `atOnce` every capture is opened on the spot as it is chosen. `before` is called before each.
+    static func walk(_ seed: UInt64, atOnce: Bool, before: () -> Void) async -> [String] {
+        let library = Library.shared, main = MainWindow.shared, pane = main.root.editor, canvas = pane.canvas
+        var state = seed &* 0x9E37_79B9_7F4A_7C15 | 1
+        func random(_ below: Int) -> Int {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return Int(state >> 33) % below
+        }
+        func spot() -> CGPoint { canvas.toView(CGPoint(x: random(1200), y: random(900))) }
+        func sum(_ bytes: [UInt8]?) -> UInt64 { (bytes ?? []).reduce(14_695_981_039_346_656_037) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 } }
+        /// Every capture there is, by its age, with what is on it.
+        func all(_ shots: [Shot]) -> String {
+            shots.map { shot in
+                let marks = shot.marks.map { "\($0.kind) \($0.a) \($0.b) \($0.ink) \($0.weight) \($0.text) \($0.number) \($0.style)" }
+                return "\(shot.id.prefix(4)) \(marks) \(String(describing: shot.crop))"
+            }.joined(separator: "\n")
+        }
+        var said: [String] = []
+        for step in 0..<80 {
+            before()
+            var word = ""
+            switch random(20) {
+            case 0...5:
+                word = "choose"
+                guard !library.shots.isEmpty else { break }
+                library.selected = library.shots[random(library.shots.count)].id
+            case 6, 7, 8:
+                word = "mark"
+                let tool = [Tool.arrow, .line, .box, .highlight, .hide, .hide, .step][random(7)]
+                canvas.key(String(tool.key), code: 0)
+                canvas.press(at: spot())
+                canvas.drag(to: spot())
+                canvas.release()
+            case 9:
+                word = "words"
+                canvas.key("t", code: 0)
+                canvas.press(at: spot())
+                canvas.type("Words \(step)")
+                // Now and then left unfinished, for whatever comes next to finish them.
+                if random(2) == 0 { canvas.endTyping(keep: true) }
+            case 10:
+                word = "undo"
+                canvas.undo(nil)
+            case 11:
+                word = "redo"
+                canvas.redo(nil)
+            case 12:
+                word = "crop"
+                canvas.key("c", code: 0)
+                canvas.press(at: spot())
+                canvas.drag(to: spot())
+                canvas.release()
+                if random(3) > 0 { canvas.key("", code: 36) }
+            case 13:
+                word = "delete"
+                if library.shots.count > 4, let id = library.selected { library.remove(id) }
+            case 14:
+                word = "copy"
+                pane.copyPicture()
+                said.append("copied \(sum(Clipboard.board.data(forType: .png).map { [UInt8]($0) }))")
+            case 15:
+                word = "zoom"
+                canvas.key(["=", "-", "9"][random(3)], code: 0, modifiers: .command)
+                canvas.pan(by: CGSize(width: random(200) - 100, height: random(200) - 100))
+            case 16:
+                word = "select"
+                canvas.key("v", code: 0)
+                canvas.press(at: spot())
+                canvas.drag(to: spot())
+                canvas.release()
+                if random(2) == 0 { canvas.key("", code: 51) }
+            case 17:
+                word = "close"
+                main.close()
+                main.show(.capture)
+            case 18:
+                word = "wait"
+                try? await Task.sleep(for: .milliseconds(random(25)))
+            default:
+                word = "look"
+                canvas.finishDrawing()
+                _ = canvas.editor
+                canvas.finishDrawing()
+                said.append("seen \(sum(canvas.drawnImage?.bytes())) \(canvas.sheetFrame) \(canvas.percent)")
+            }
+            main.root.layoutSubtreeIfNeeded()
+            if atOnce { _ = canvas.editor }
+            said.append("\(step) \(word)\n\(all(library.shots))")
+        }
+        // Quitting, as the app does it, on a capture just chosen: what is on disk is all there is.
+        canvas.key("t", code: 0)
+        canvas.press(at: spot())
+        canvas.type("Half a wor")
+        if let last = library.shots.last, random(2) == 0 { library.selected = last.id }
+        canvas.endTyping(keep: true)
+        library.flush()
+        let kept = (try? Data(contentsOf: library.folder.appendingPathComponent("captures.json"))).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) }
+        said.append("kept \(kept == library.shots) \(all(kept ?? []))")
+        for shot in library.shots { said.append("whole \(sum(library.rendered(shot.id)?.bytes()))") }
+        return said
     }
 
     private static func timing() {
