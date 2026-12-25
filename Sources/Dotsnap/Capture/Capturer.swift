@@ -13,10 +13,10 @@ enum Capturer {
     /// Called with every new capture.
     static var taken: (Shot, ScreenInfo) -> Void = { _, _ in }
 
-    /// Starts a capture and does not wait for it. `delay` gives a menu time to close first.
-    static func start(_ mode: CaptureMode, delay: TimeInterval = 0) {
+    /// Starts a capture and does not wait for it. One chosen from a menu begins once that menu is gone.
+    static func start(_ mode: CaptureMode, fromMenu: Bool = false) {
         Task { @MainActor in
-            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            if fromMenu { await MenuWatch.shared.gone() }
             await run(mode)
         }
     }

@@ -162,9 +162,9 @@ final class Sidebar: FlippedView {
     }
 
     /// The ways to capture, each with its shortcut beside it.
-    static func newItems(delay: TimeInterval = 0.35) -> [NSMenuItem] {
+    static func newItems() -> [NSMenuItem] {
         CaptureMode.allCases.map { mode in
-            let item = ActionItem(mode.title, symbol: mode.symbol) { Capturer.start(mode, delay: delay) }
+            let item = ActionItem(mode.title, symbol: mode.symbol) { Capturer.start(mode, fromMenu: true) }
             if let shortcut = Hotkeys.shortcut(for: mode), let key = shortcut.menuKey {
                 item.keyEquivalent = key
                 item.keyEquivalentModifierMask = shortcut.modifiers

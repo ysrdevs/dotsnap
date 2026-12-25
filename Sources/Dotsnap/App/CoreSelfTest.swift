@@ -88,6 +88,7 @@ enum CoreSelfTest {
         madeUpScreen()
         await captures()
         await captureButton()
+        await menuGone()
         history()
         marks()
         files()
@@ -364,6 +365,82 @@ enum CoreSelfTest {
         do { _ = try await source.grab(ScreenInfo(id: 7, name: "Gone", frame: .zero, scale: 1)) } catch { if case CaptureError.noScreen = error { none = true } }
         check(none, "and a screen that was unplugged")
         CardController.shared.dismiss()
+    }
+
+    /// A capture chosen from a menu begins when the menu is gone, and never later than it used to.
+    private static func menuGone() async {
+        /// How long is waited for a menu that is in the list until `until`, looked at every 10 ms.
+        func waited(seen: Bool, until end: Double, closed: Double = 0) -> Double {
+            var wait = MenuWait(seen: seen), looks = 0
+            var now: Double { Double(looks) / 100 }
+            while !wait.look(open: now < closed, shown: now < end, waited: now) { looks += 1 }
+            return now
+        }
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.001 }
+        check(near(waited(seen: true, until: 0), 0.02), "a menu that was seen and is gone is waited for no longer than it takes to be sure")
+        check(near(waited(seen: false, until: 0), 0.35), "a menu that was never seen is waited for as long as ever: it may be fading all the same")
+        check(near(waited(seen: true, until: 0.2), 0.22) && near(waited(seen: false, until: 0.2), 0.22), "one that fades is waited for until it is gone")
+        check(near(waited(seen: true, until: 9), 0.35), "one that stays is waited for as long as ever, and no longer")
+        check(near(waited(seen: true, until: 0, closed: 0.1), 0.12) && near(waited(seen: true, until: 0, closed: 9), 0.35), "and so is one that is still being chosen from")
+        var flicker = MenuWait(seen: true)
+        let looks = [false, false, true, false, false, false].map { flicker.look(open: false, shown: $0, waited: 0) }
+        check(looks == [false, false, false, false, false, true], "a menu that comes back is not gone")
+
+        // What the window server says, made up: which of its windows is a menu of the app's own.
+        func entry(_ process: Int, _ layer: Int, _ alpha: Double = 1) -> [String: Any] {
+            [kCGWindowOwnerPID as String: process, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha]
+        }
+        let menu = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        check(LiveScreen.hasMenu([entry(8, 0), entry(7, 0), entry(7, menu)], of: 7) && LiveScreen.hasMenu([entry(7, menu, 0.05)], of: 7), "a menu of the app's own is found in the list, also when it has all but faded")
+        check(!LiveScreen.hasMenu([entry(8, menu), entry(7, 0), entry(7, 3), entry(7, 25), entry(7, menu, 0)], of: 7) && !LiveScreen.hasMenu([], of: 7), "another app's menu, a pin, a window and the menu bar item are none")
+
+        guard let source else { return }
+        let watch = MenuWatch.shared
+        defer { source.ownMenu = { false } }
+        /// Opens a menu, chooses the area capture in it, and lets it fade for so long. Returns the time from the
+        /// choice to the overlay, and whether anything was taken while the menu was there.
+        func capture(fading: Double, seen: Bool = true) async -> (time: Double, early: Bool) {
+            var end = Double.infinity, early = false
+            let grabs = source.grabs, now = { ProcessInfo.processInfo.systemUptime }
+            source.ownMenu = {
+                let shown = seen && now() < end
+                if shown, source.grabs != grabs { early = true }
+                return shown
+            }
+            watch.opened()
+            if seen { await until { watch.seen } } else { await wait(0.12) }
+            let start = now()
+            Sidebar.newItems().compactMap { $0 as? ActionItem }.first?.fire()
+            watch.ended()
+            end = start + fading
+            await until { source.grabs != grabs }
+            if now() < end { early = true }
+            await until { OverlayController.shared.isOpen }
+            let time = now() - start
+            OverlayController.shared.cancel()
+            await until { !Capturer.busy }
+            return (time, early)
+        }
+        // Three tries, as a busy Mac may be late once.
+        var quick = 9.0, early = false
+        for _ in 0..<3 where quick >= MenuWait.longest {
+            let one = await capture(fading: 0.06)
+            quick = min(quick, one.time)
+            early = early || one.early
+        }
+        check(quick < MenuWait.longest, "a capture from a menu begins sooner than it used to when the menu is gone sooner")
+        let slow = await capture(fading: 0.2)
+        check(!early && !slow.early, "and never while the menu is on the screen")
+        let unseen = await capture(fading: 0, seen: false)
+        check(unseen.time >= MenuWait.longest, "where the menu cannot be seen in the list, the wait is what it was")
+        let stays = await capture(fading: 60)
+        check(stays.time >= MenuWait.longest && stays.time < 3, "and where it stays in the list, no longer than it was")
+        // Chosen with keys and no menu, long after the last one closed.
+        source.ownMenu = { false }
+        await wait(MenuWait.longest)
+        let start = ProcessInfo.processInfo.systemUptime
+        await watch.gone()
+        check(!watch.isOpen && ProcessInfo.processInfo.systemUptime - start >= MenuWait.longest, "a menu that closed long ago does not count as seen")
     }
 
     /// The first button a new user sees has no menu to wait for, and its window is not in the picture.

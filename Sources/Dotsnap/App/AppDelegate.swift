@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// windows a picture of the screen leaves out. The checks run with the same wiring.
     static func wire() {
         Hotkeys.fire = { Capturer.start($0) }
+        MenuWatch.shared.start()
         Capturer.needsPermission = { MainWindow.shared.show(.permission) }
         Capturer.taken = { shot, screen in
             // Whoever has taken a capture needs no welcome any more.

@@ -53,7 +53,12 @@ macOS is asked for a window without its shadow (`ignoreShadowsSingleWindow`). Wh
 the app draws its own (`Trim.shadowed`), the same on every Mac, on a see-through margin.
 
 A shortcut and the button in the empty window start at once: the app's own windows are not in the picture. A
-capture chosen from a menu of the app's own waits 0.35 seconds, as a menu fades after the choice and would be in it.
+capture chosen from a menu of the app's own waits until that menu is off the screen (`MenuWatch.gone`), as a
+menu fades after the choice, is not among the app's windows, and would be in the picture. The capture goes on
+early only when the window server's list of windows showed this menu, open or fading, and then shows no menu
+of the app's for three looks in a row, a frame apart, with nothing being chosen from any more (`MenuWait`). In
+every other case, such as a menu that never was in the list, it waits 0.35 seconds. Menus of other apps are not
+waited for and stay in.
 
 ## Choosing
 
@@ -219,7 +224,10 @@ small window of its own with four coloured squares and takes pictures of that wi
 itself, and its screen with every other window left out, once alone and once on a backdrop of the check's own
 that sits under everything else. It checks their size, scale and colours, the see-through corner, and that a
 place on the screen is the same place in the picture. Only the part under the check's window is kept, in the
-scratch folder. With `--real-folder` added it also asks macOS about the Desktop folder the way the Allow
+scratch folder. With `--menus` added it opens a menu of its own three times, twice from the menu bar,
+and each time waits for the line in it to be chosen: it checks that the menu is not in the picture a capture
+would begin with, that the item in the menu bar is no longer lit, and says how long was waited. With
+`--real-folder` added it also asks macOS about the Desktop folder the way the Allow
 button does: the folder is opened, and nothing in it is read or written.
 
 With `DOTSNAP_HOME` set the app shows a made-up screen, keeps its settings and captures in that folder, keeps
@@ -230,6 +238,7 @@ never asks macOS anything. Checks and pictures refuse to run without it.
 | --- | --- |
 | `DOTSNAP_HOME=<folder>` | A made-up screen, settings and captures in that folder, windows off screen, nothing asked of macOS |
 | `--real-screen` | With `DOTSNAP_HOME`: the real screen all the same, for the `screen` check |
+| `--menus` | With the `screen` check: also looks for a menu of the app's own in the picture, three times |
 | `--real-folder` | With the `screen` check: macOS is asked about the Desktop folder too |
 | `DOTSNAP_DEMO=<name>` with `DOTSNAP_CAPTURE=<png>` | A picture of a made-up scene: `editor`, `hide`, `text`, `crop`, `select`, `empty`, `settings`, `permission`, `welcome`, `about`, `area`, `window`, `desk` |
 | `DOTSNAP_STEP=<number>` | How far along the scene is: how many marks are drawn, or how far an area's drag has got from 0 to 1 |
